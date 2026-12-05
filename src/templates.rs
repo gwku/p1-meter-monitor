@@ -16,14 +16,12 @@ pub struct MonthlyHtmlOptions<'a> {
 }
 
 struct PrevMonthComparison {
-    electricity_consumed: f64,
     electricity_consumed_diff: f64,
     electricity_consumed_diff_str: String,
-    electricity_consumed_diff_percent: String,
-    gas_consumed: f64,
+    electricity_consumed_diff_percent: Option<String>,
     gas_consumed_diff: f64,
     gas_consumed_diff_str: String,
-    gas_consumed_diff_percent: String,
+    gas_consumed_diff_percent: Option<String>,
 }
 
 #[derive(Template)]
@@ -121,29 +119,28 @@ pub fn generate_monthly_html(
         opts.prev_month_stats.and_then(|prev| {
             if prev.total_records > 0 && (prev.electricity_consumed > 0.0 || prev.gas_consumed > 0.0)
             {
-                let elec_diff = round_decimals(stats.electricity_consumed - prev.electricity_consumed, 2);
+                let elec_diff =
+                    round_decimals(stats.electricity_consumed - prev.electricity_consumed, 2);
                 let elec_pct = if prev.electricity_consumed > 0.0 {
-                    round_decimals(elec_diff / prev.electricity_consumed * 100.0, 1)
+                    Some(fmt_percent(elec_diff / prev.electricity_consumed * 100.0))
                 } else {
-                    0.0
+                    None
                 };
 
                 let gas_diff = round_decimals(stats.gas_consumed - prev.gas_consumed, 2);
                 let gas_pct = if prev.gas_consumed > 0.0 {
-                    round_decimals(gas_diff / prev.gas_consumed * 100.0, 1)
+                    Some(fmt_percent(gas_diff / prev.gas_consumed * 100.0))
                 } else {
-                    0.0
+                    None
                 };
 
                 Some(PrevMonthComparison {
-                    electricity_consumed: prev.electricity_consumed,
                     electricity_consumed_diff: elec_diff,
                     electricity_consumed_diff_str: fmt_diff_number(elec_diff),
-                    electricity_consumed_diff_percent: fmt_percent(elec_pct),
-                    gas_consumed: prev.gas_consumed,
+                    electricity_consumed_diff_percent: elec_pct,
                     gas_consumed_diff: gas_diff,
                     gas_consumed_diff_str: fmt_diff_number(gas_diff),
-                    gas_consumed_diff_percent: fmt_percent(gas_pct),
+                    gas_consumed_diff_percent: gas_pct,
                 })
             } else {
                 None
@@ -212,9 +209,9 @@ mod tests {
         PeriodStats {
             total_records: 42953,
             period_start: Some(
-                NaiveDate::from_ymd_opt(2026, 11, 1)
+                NaiveDate::from_ymd_opt(2026, 10, 31)
                     .unwrap()
-                    .and_hms_opt(0, 0, 24)
+                    .and_hms_opt(23, 0, 24)
                     .unwrap(),
             ),
             period_end: Some(
@@ -265,6 +262,32 @@ mod tests {
         assert!(html.contains("data:image/png;base64,AAAA"));
         assert!(html.contains("data:image/png;base64,BBBB"));
         assert!(html.contains("Gedetailleerde CSV"));
+    }
+
+    #[test]
+    fn omits_percentage_when_previous_baseline_is_zero() {
+        let stats = sample_stats();
+        let mut prev = sample_stats();
+        prev.electricity_consumed = 0.0;
+        prev.gas_consumed = 20.0;
+
+        let html = generate_monthly_html(
+            &stats,
+            None,
+            &MonthlyHtmlOptions {
+                has_csv_attachment: false,
+                graph_image: None,
+                yearly_graph_image: None,
+                prev_month_stats: Some(&prev),
+                report_title: "Maandoverzicht",
+                report_type: "maandoverzicht",
+                is_monthly: true,
+            },
+        );
+
+        assert!(html.contains("Elektriciteit: +632.8 kWh<br>"));
+        assert!(!html.contains("+0.0%"));
+        assert!(html.contains("Gas: +11.75 m³ (+58.8%)"));
     }
 
     #[test]

@@ -7,10 +7,12 @@ use chrono_tz::Europe::Amsterdam;
 use chrono_tz::Tz;
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::{self, MissedTickBehavior};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(3600);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Compute the next 1st-of-month at 00:00:00 Europe/Amsterdam strictly after `now`.
 pub fn next_monthly_run(now: DateTime<Tz>) -> DateTime<Tz> {
@@ -47,6 +49,9 @@ pub fn next_weekly_monday_run(now: DateTime<Tz>) -> DateTime<Tz> {
 
 async fn sleep_until_tz(target: DateTime<Tz>, shutdown: &mut watch::Receiver<bool>) -> bool {
     loop {
+        if *shutdown.borrow() {
+            return false;
+        }
         let now = Utc::now();
         let remaining = target.with_timezone(&Utc) - now;
         if remaining <= ChronoDuration::zero() {
@@ -67,13 +72,56 @@ async fn sleep_until_tz(target: DateTime<Tz>, shutdown: &mut watch::Receiver<boo
     }
 }
 
+async fn drain_or_abort(handles: Vec<(&'static str, JoinHandle<()>)>, deadline: Duration) {
+    let drain = async {
+        for (name, handle) in handles {
+            if let Err(e) = handle.await {
+                if !e.is_cancelled() {
+                    warn!("Task '{}' ended with error during shutdown: {}", name, e);
+                }
+            }
+        }
+    };
+
+    // Wait up to `deadline`; if any task is stuck on slow external I/O, Tokio drops the future
+    // and exits cleanly before Kubernetes SIGKILLs the container.
+    if time::timeout(deadline, drain).await.is_err() {
+        warn!(
+            "Shutdown drain exceeded {:?}; exiting cleanly without waiting further",
+            deadline
+        );
+    }
+}
+
 pub async fn run_daemon(config: AppConfig) -> Result<()> {
+    // Register SIGINT/SIGTERM handlers BEFORE any startup network I/O so signals during
+    // QuestDB initialization still trigger a clean, bounded shutdown.
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = signal_tx.send(true);
+    });
+
     info!("{}", "=".repeat(70));
     info!("P1 Meter Monitor Starting (Rust)");
     info!("{}", "=".repeat(70));
 
     let mut collector = P1Collector::new(&config)?;
-    collector.init_database().await;
+    tokio::select! {
+        _ = collector.init_database() => {}
+        _ = shutdown_rx.changed() => {
+            if *shutdown_rx.borrow() {
+                info!("Shutdown signal received during startup. Exiting cleanly.");
+                return Ok(());
+            }
+        }
+    }
+
+    if *shutdown_rx.borrow() {
+        info!("Shutdown signal received during startup. Exiting cleanly.");
+        return Ok(());
+    }
 
     info!(
         "✓ Data collection scheduled every {}s",
@@ -90,13 +138,13 @@ pub async fn run_daemon(config: AppConfig) -> Result<()> {
     info!("System running. Send SIGTERM or Ctrl+C to stop.");
     info!("{}", "=".repeat(70));
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut tasks: Vec<(&'static str, JoinHandle<()>)> = Vec::new();
 
     // Monthly report task
-    let monthly_handle = if config.enable_monthly_report {
+    if config.enable_monthly_report {
         let cfg = config.clone();
         let mut rx = shutdown_rx.clone();
-        Some(tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let reporter = match P1Reporter::new(cfg) {
                 Ok(r) => r,
                 Err(e) => {
@@ -113,19 +161,24 @@ pub async fn run_daemon(config: AppConfig) -> Result<()> {
                 if let Err(e) = reporter.send_monthly_report().await {
                     error!("Scheduled monthly report failed: {:#}", e);
                 }
-                // Advance past the exact trigger second before computing next month
-                time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = time::sleep(Duration::from_secs(2)) => {}
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                    }
+                }
             }
-        }))
-    } else {
-        None
-    };
+        });
+        tasks.push(("monthly_report", handle));
+    }
 
     // Weekly CSV export task
-    let weekly_handle = if config.enable_weekly_export {
+    if config.enable_weekly_export {
         let cfg = config.clone();
         let mut rx = shutdown_rx.clone();
-        Some(tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let reporter = match P1Reporter::new(cfg) {
                 Ok(r) => r,
                 Err(e) => {
@@ -142,18 +195,23 @@ pub async fn run_daemon(config: AppConfig) -> Result<()> {
                 if let Err(e) = reporter.export_weekly_csv().await {
                     error!("Scheduled weekly CSV export failed: {:#}", e);
                 }
-                time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = time::sleep(Duration::from_secs(2)) => {}
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                    }
+                }
             }
-        }))
-    } else {
-        None
-    };
+        });
+        tasks.push(("weekly_export", handle));
+    }
 
     // Collector task
     let interval_secs = config.collection_interval_secs;
     let mut collect_rx = shutdown_rx.clone();
     let collector_handle = tokio::spawn(async move {
-        // Brief startup settle delay (2s vs Python's 10s for near-zero rollout gap)
         tokio::select! {
             _ = time::sleep(Duration::from_secs(2)) => {}
             _ = collect_rx.changed() => {
@@ -163,12 +221,13 @@ pub async fn run_daemon(config: AppConfig) -> Result<()> {
             }
         }
 
-        info!("Running initial data collection...");
-        let _ = collector.collect().await;
+        if !*collect_rx.borrow() {
+            info!("Running initial data collection...");
+            let _ = collector.collect().await;
+        }
 
         let mut ticker = time::interval(Duration::from_secs(interval_secs));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        // Consume the immediate first tick since we just collected above
         ticker.tick().await;
 
         loop {
@@ -184,20 +243,17 @@ pub async fn run_daemon(config: AppConfig) -> Result<()> {
             }
         }
     });
+    tasks.push(("collector", collector_handle));
 
-    // Wait for SIGINT or SIGTERM
-    wait_for_shutdown_signal().await;
+    // Wait until signal handler sets shutdown = true
+    while !*shutdown_rx.borrow() {
+        if shutdown_rx.changed().await.is_err() {
+            break;
+        }
+    }
+
     info!("Shutting down...");
-    let _ = shutdown_tx.send(true);
-
-    let _ = collector_handle.await;
-    if let Some(h) = monthly_handle {
-        let _ = h.await;
-    }
-    if let Some(h) = weekly_handle {
-        let _ = h.await;
-    }
-
+    drain_or_abort(tasks, SHUTDOWN_DRAIN_TIMEOUT).await;
     info!("Shutdown complete.");
     Ok(())
 }
@@ -247,14 +303,12 @@ mod tests {
 
     #[test]
     fn weekly_schedule_picks_next_monday() {
-        // 2026-12-05 is Saturday -> next Monday is 2026-12-07
         let sat = Amsterdam.with_ymd_and_hms(2026, 12, 5, 21, 50, 0).unwrap();
         assert_eq!(
             next_weekly_monday_run(sat),
             Amsterdam.with_ymd_and_hms(2026, 12, 7, 0, 0, 0).unwrap()
         );
 
-        // 2026-12-07 is Monday -> next Monday is 2026-12-14
         let mon = Amsterdam.with_ymd_and_hms(2026, 12, 7, 0, 0, 1).unwrap();
         assert_eq!(
             next_weekly_monday_run(mon),

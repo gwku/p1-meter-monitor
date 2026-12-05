@@ -38,21 +38,35 @@ pub fn init(log_file: Option<&Path>) {
             .and_then(|n| n.to_str())
             .unwrap_or("p1-meter-monitor.log");
 
-        let _ = fs::create_dir_all(dir);
+        if let Err(e) = fs::create_dir_all(dir) {
+            eprintln!(
+                "Warning: could not create log directory {:?}: {} (falling back to stdout only)",
+                dir, e
+            );
+            return None;
+        }
 
-        RollingFileAppender::builder()
+        match RollingFileAppender::builder()
             .rotation(Rotation::DAILY)
             .filename_prefix(prefix)
             .max_log_files(7)
             .build(dir)
-            .ok()
-            .map(|appender| {
+        {
+            Ok(appender) => Some(
                 fmt::layer()
                     .with_timer(AmsterdamTimer)
                     .with_target(true)
                     .with_ansi(false)
-                    .with_writer(appender)
-            })
+                    .with_writer(appender),
+            ),
+            Err(e) => {
+                eprintln!(
+                    "Warning: could not initialize log file {:?}: {} (falling back to stdout only)",
+                    path, e
+                );
+                None
+            }
+        }
     });
 
     let _ = tracing_subscriber::registry()

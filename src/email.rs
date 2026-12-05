@@ -102,9 +102,9 @@ impl EmailSender {
             }
         };
 
-        mailer
-            .send(email)
+        tokio::time::timeout(Duration::from_secs(30), mailer.send(email))
             .await
+            .context("Timed out sending email via SMTP (30s)")?
             .context("Failed to send email via SMTP")?;
 
         let count = self.config.smtp_to.len();

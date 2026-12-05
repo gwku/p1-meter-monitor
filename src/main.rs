@@ -5,7 +5,10 @@ use p1_meter_monitor::collector::P1Collector;
 use p1_meter_monitor::config::{AppConfig, QuestDbConfig};
 use p1_meter_monitor::db::QuestDbClient;
 use p1_meter_monitor::logging;
-use p1_meter_monitor::reporter::{amsterdam_now_naive, calculate_period, P1Reporter, PeriodPreset};
+use p1_meter_monitor::reporter::{
+    amsterdam_midnight, amsterdam_now, calculate_period, inclusive_display_end, is_single_full_month,
+    P1Reporter, PeriodPreset, PeriodSpec, ReportKind,
+};
 use p1_meter_monitor::scheduler;
 use std::fs;
 use std::path::PathBuf;
@@ -49,11 +52,11 @@ struct ReportArgs {
     #[arg(long, value_enum)]
     period: Option<PeriodPreset>,
 
-    /// Start date (YYYY-MM-DD)
+    /// Inclusive start date in Europe/Amsterdam (YYYY-MM-DD)
     #[arg(long)]
     start: Option<String>,
 
-    /// End date (YYYY-MM-DD)
+    /// Exclusive end date in Europe/Amsterdam (YYYY-MM-DD)
     #[arg(long)]
     end: Option<String>,
 
@@ -65,7 +68,7 @@ struct ReportArgs {
     #[arg(long)]
     no_csv: bool,
 
-    /// Output file path for --csv-only or --render-html
+    /// Output file path for --csv-only or --dry-run
     #[arg(long)]
     output: Option<PathBuf>,
 
@@ -139,42 +142,57 @@ async fn run_report(args: ReportArgs) -> Result<()> {
         bail!("--output must be specified when using --csv-only");
     }
 
-    let (start_date, end_date, period_name) = if let Some(preset) = args.period {
-        let now = amsterdam_now_naive();
-        let (s, e, name) = calculate_period(preset, now);
-        info!("Period: {}", name);
-        (s, e, name)
+    let spec = if let Some(preset) = args.period {
+        let spec = calculate_period(preset, amsterdam_now());
+        info!("Period: {}", spec.name);
+        spec
     } else {
         let start_str = args.start.as_deref().unwrap();
         let end_str = args.end.as_deref().unwrap();
-        let start_d = NaiveDate::parse_from_str(start_str, "%Y-%m-%d")
-            .with_context(|| format!("Invalid --start date '{}', expected YYYY-MM-DD", start_str))?;
+        let start_d = NaiveDate::parse_from_str(start_str, "%Y-%m-%d").with_context(|| {
+            format!("Invalid --start date '{}', expected YYYY-MM-DD", start_str)
+        })?;
         let end_d = NaiveDate::parse_from_str(end_str, "%Y-%m-%d")
             .with_context(|| format!("Invalid --end date '{}', expected YYYY-MM-DD", end_str))?;
-        let start_dt = start_d.and_hms_opt(0, 0, 0).unwrap();
-        let end_dt = end_d.and_hms_opt(0, 0, 0).unwrap();
-        let name = format!(
-            "{} tot {}",
-            start_dt.format("%d-%m-%Y"),
-            end_dt.format("%d-%m-%Y")
-        );
+        if end_d <= start_d {
+            bail!("--end ({}) must be strictly after --start ({})", end_d, start_d);
+        }
+        let start = amsterdam_midnight(start_d);
+        let end = amsterdam_midnight(end_d);
+        let display_end = inclusive_display_end(start, end);
+        let kind = if is_single_full_month(start, end) {
+            ReportKind::Monthly
+        } else {
+            ReportKind::Other
+        };
+        let name = if kind == ReportKind::Monthly {
+            start.format("%B %Y").to_string()
+        } else {
+            format!(
+                "{} tot {}",
+                start.format("%d-%m-%Y"),
+                display_end.format("%d-%m-%Y")
+            )
+        };
         info!("Custom range: {}", name);
-        (start_dt, end_dt, name)
+        PeriodSpec {
+            start,
+            end,
+            name,
+            kind,
+        }
     };
 
-    info!("Start: {}", start_date);
-    info!("End: {}", end_date);
+    info!("Start: {}", spec.start);
+    info!("End: {}", spec.end);
 
     if args.csv_only {
         let out = args.output.as_deref().unwrap();
-        return reporter.write_csv_to_file(start_date, end_date, out).await;
+        return reporter.write_csv_to_file(spec.start, spec.end, out).await;
     }
 
     if args.dry_run {
-        let Some(report) = reporter
-            .build_period_report(start_date, end_date, Some(&period_name), !args.no_csv)
-            .await?
-        else {
+        let Some(report) = reporter.build_period_report(&spec, !args.no_csv).await? else {
             bail!("No data available for the specified period");
         };
 
@@ -190,11 +208,17 @@ async fn run_report(args: ReportArgs) -> Result<()> {
         }
 
         let t = &report.timings;
-        println!("period={} start={} end={}", period_name, start_date, end_date);
-        println!("stats_ms={:.2} records={}", t.stats_ms, report.stats.total_records);
+        println!("period={} start={} end={}", spec.name, spec.start, spec.end);
+        println!(
+            "stats_ms={:.2} records={}",
+            t.stats_ms, report.stats.total_records
+        );
         println!("prev_stats_ms={:.2}", t.prev_stats_ms);
         println!("live_fetch_ms={:.2}", t.live_fetch_ms);
-        println!("csv_export_ms={:.2} csv_bytes={}", t.csv_export_ms, t.csv_bytes);
+        println!(
+            "csv_export_ms={:.2} csv_bytes={}",
+            t.csv_export_ms, t.csv_bytes
+        );
         println!(
             "period_graph_ms={:.2} b64_bytes={}",
             t.period_graph_ms, t.period_graph_b64_bytes
@@ -203,7 +227,10 @@ async fn run_report(args: ReportArgs) -> Result<()> {
             "yearly_graph_ms={:.2} b64_bytes={}",
             t.yearly_graph_ms, t.yearly_graph_b64_bytes
         );
-        println!("html_render_ms={:.2} html_bytes={}", t.html_render_ms, t.html_bytes);
+        println!(
+            "html_render_ms={:.2} html_bytes={}",
+            t.html_render_ms, t.html_bytes
+        );
         println!("total_report_ms={:.2}", t.total_ms);
         println!(
             "stats_summary=consumed:{:.2} t1:{:.2} t2:{:.2} produced:{:.2} gas:{:.2} avg_w:{:.0} peak_w:{:.0}",
@@ -218,9 +245,7 @@ async fn run_report(args: ReportArgs) -> Result<()> {
         return Ok(());
     }
 
-    let sent = reporter
-        .send_period_report(start_date, end_date, Some(&period_name), !args.no_csv)
-        .await?;
+    let sent = reporter.send_period_report(&spec, !args.no_csv).await?;
     if !sent {
         bail!("No data available for the specified period");
     }

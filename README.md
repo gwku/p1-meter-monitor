@@ -22,7 +22,7 @@ by a HomeWizard P1 dongle (`/api/v1/data`).
 
 ## Requirements
 
-- Docker and Docker Compose (or Rust 1.85+ for local builds)
+- Docker and Docker Compose (or Rust 1.88+ for local builds)
 - A P1 meter reachable over HTTP that returns JSON (e.g. HomeWizard P1)
 - An SMTP account for sending reports
 
@@ -70,9 +70,9 @@ Reports default to sending email. Run the reporter inside the container:
 docker compose exec p1-meter-monitor p1-meter-monitor report --period month
 docker compose exec p1-meter-monitor p1-meter-monitor report --period this-month
 
-# Custom date range
+# Custom date range (`--start` inclusive, `--end` exclusive, in Europe/Amsterdam time)
 docker compose exec p1-meter-monitor p1-meter-monitor report \
-  --start 2025-01-01 --end 2025-01-31
+  --start 2025-01-01 --end 2025-02-01
 
 # Write CSV only, no email
 docker compose exec p1-meter-monitor p1-meter-monitor report \

@@ -1,14 +1,17 @@
-use crate::db::{GraphPoint, MonthlyTotal};
+use crate::db::MonthlyTotal;
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use chrono::{Datelike, NaiveDateTime};
+use chrono::{Datelike, TimeZone, Utc};
+use chrono_tz::Europe::Amsterdam;
 use plotters::prelude::*;
 use plotters::style::register_font;
 use std::sync::Once;
 
 const FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
 const FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-Bold.ttf");
+
+pub const DEFAULT_CHART_BUCKETS: usize = 900;
 
 static INIT_FONTS: Once = Once::new();
 
@@ -17,6 +20,158 @@ fn ensure_fonts_registered() {
         let _ = register_font("sans-serif", FontStyle::Normal, FONT_REGULAR);
         let _ = register_font("sans-serif", FontStyle::Bold, FONT_BOLD);
     });
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BucketMinMax {
+    min_pt: (i64, f64),
+    max_pt: (i64, f64),
+}
+
+/// Fixed-memory streaming min/max bucket decimator over a known `[start_ts, end_ts]` range.
+/// Keeps at most `2 * max_buckets` points regardless of input row count (even millions of rows).
+#[derive(Debug, Clone)]
+pub struct StreamingSeriesDecimator {
+    start_ts: i64,
+    span_secs: i64,
+    buckets: Vec<Option<BucketMinMax>>,
+    count: usize,
+}
+
+impl StreamingSeriesDecimator {
+    pub fn new(start_ts: i64, end_ts: i64, max_buckets: usize) -> Self {
+        let max_buckets = max_buckets.max(1);
+        let span_secs = (end_ts - start_ts).max(1);
+        Self {
+            start_ts,
+            span_secs,
+            buckets: vec![None; max_buckets],
+            count: 0,
+        }
+    }
+
+    pub fn push(&mut self, ts: i64, val: f64) {
+        if !val.is_finite() {
+            return;
+        }
+        self.count += 1;
+        let num_buckets = self.buckets.len();
+        let rel = (ts - self.start_ts).clamp(0, self.span_secs) as u128;
+        let idx = ((rel * (num_buckets as u128 - 1)) / (self.span_secs as u128)) as usize;
+        let idx = idx.min(num_buckets - 1);
+
+        match &mut self.buckets[idx] {
+            None => {
+                self.buckets[idx] = Some(BucketMinMax {
+                    min_pt: (ts, val),
+                    max_pt: (ts, val),
+                });
+            }
+            Some(b) => {
+                if val < b.min_pt.1 {
+                    b.min_pt = (ts, val);
+                }
+                if val > b.max_pt.1 {
+                    b.max_pt = (ts, val);
+                }
+            }
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn finish(self) -> Vec<(i64, f64)> {
+        let mut out = Vec::with_capacity(self.buckets.len() * 2);
+        for b in self.buckets.into_iter().flatten() {
+            if b.min_pt == b.max_pt {
+                out.push(b.min_pt);
+            } else if b.min_pt.0 <= b.max_pt.0 {
+                out.push(b.min_pt);
+                out.push(b.max_pt);
+            } else {
+                out.push(b.max_pt);
+                out.push(b.min_pt);
+            }
+        }
+        out
+    }
+}
+
+/// Bounded streaming accumulator for the two-panel period chart.
+#[derive(Debug, Clone)]
+pub struct PeriodGraphAccumulator {
+    power: StreamingSeriesDecimator,
+    import_kwh: StreamingSeriesDecimator,
+    export_kwh: StreamingSeriesDecimator,
+    first_ts: Option<i64>,
+    last_ts: Option<i64>,
+    total_points: usize,
+}
+
+impl PeriodGraphAccumulator {
+    pub fn new(start_ts: i64, end_ts: i64) -> Self {
+        Self {
+            power: StreamingSeriesDecimator::new(start_ts, end_ts, DEFAULT_CHART_BUCKETS),
+            import_kwh: StreamingSeriesDecimator::new(start_ts, end_ts, DEFAULT_CHART_BUCKETS),
+            export_kwh: StreamingSeriesDecimator::new(start_ts, end_ts, DEFAULT_CHART_BUCKETS),
+            first_ts: None,
+            last_ts: None,
+            total_points: 0,
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        ts_utc_secs: i64,
+        active_power_w: Option<f64>,
+        total_power_import_kwh: Option<f64>,
+        total_power_export_kwh: Option<f64>,
+    ) {
+        self.total_points += 1;
+        if self.first_ts.is_none() {
+            self.first_ts = Some(ts_utc_secs);
+        }
+        self.last_ts = Some(ts_utc_secs);
+
+        if let Some(v) = active_power_w {
+            self.power.push(ts_utc_secs, v);
+        }
+        if let Some(v) = total_power_import_kwh {
+            self.import_kwh.push(ts_utc_secs, v);
+        }
+        if let Some(v) = total_power_export_kwh {
+            self.export_kwh.push(ts_utc_secs, v);
+        }
+    }
+
+    pub fn finish(self) -> Option<PeriodGraphSeries> {
+        if self.total_points < 2 {
+            return None;
+        }
+        let x_min = self.first_ts?;
+        let mut x_max = self.last_ts?;
+        if x_max <= x_min {
+            x_max = x_min + 60;
+        }
+        Some(PeriodGraphSeries {
+            x_min,
+            x_max,
+            power_pts: self.power.finish(),
+            import_pts: self.import_kwh.finish(),
+            export_pts: self.export_kwh.finish(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PeriodGraphSeries {
+    pub x_min: i64,
+    pub x_max: i64,
+    pub power_pts: Vec<(i64, f64)>,
+    pub import_pts: Vec<(i64, f64)>,
+    pub export_pts: Vec<(i64, f64)>,
 }
 
 fn encode_rgb_to_png_base64(width: u32, height: u32, rgb: &[u8]) -> Result<String> {
@@ -34,40 +189,6 @@ fn encode_rgb_to_png_base64(width: u32, height: u32, rgb: &[u8]) -> Result<Strin
             .context("Failed to write PNG pixel data")?;
     }
     Ok(BASE64.encode(&png_bytes))
-}
-
-/// Min-max bucket decimation preserving peaks/valleys when there are many points.
-fn decimate_series(points: &[(i64, f64)], max_buckets: usize) -> Vec<(i64, f64)> {
-    if points.len() <= max_buckets * 2 {
-        return points.to_vec();
-    }
-    let chunk_size = points.len().div_ceil(max_buckets);
-    let mut out = Vec::with_capacity(max_buckets * 2 + 2);
-    for chunk in points.chunks(chunk_size) {
-        if chunk.is_empty() {
-            continue;
-        }
-        let mut min_idx = 0usize;
-        let mut max_idx = 0usize;
-        for (i, &(_, v)) in chunk.iter().enumerate() {
-            if v < chunk[min_idx].1 {
-                min_idx = i;
-            }
-            if v > chunk[max_idx].1 {
-                max_idx = i;
-            }
-        }
-        if min_idx == max_idx {
-            out.push(chunk[min_idx]);
-        } else if min_idx < max_idx {
-            out.push(chunk[min_idx]);
-            out.push(chunk[max_idx]);
-        } else {
-            out.push(chunk[max_idx]);
-            out.push(chunk[min_idx]);
-        }
-    }
-    out
 }
 
 fn safe_range(min_v: f64, max_v: f64, force_zero_floor: bool) -> (f64, f64) {
@@ -102,9 +223,9 @@ fn safe_range(min_v: f64, max_v: f64, force_zero_floor: bool) -> (f64, f64) {
     }
 }
 
-fn format_ts_dd_mm(ts_secs: i64) -> String {
+fn format_ts_dd_mm_amsterdam(ts_secs: i64) -> String {
     chrono::DateTime::from_timestamp(ts_secs, 0)
-        .map(|dt| dt.format("%d-%m").to_string())
+        .map(|dt| dt.with_timezone(&Amsterdam).format("%d-%m").to_string())
         .unwrap_or_default()
 }
 
@@ -126,8 +247,8 @@ fn month_abbrev(month: u32) -> &'static str {
     }
 }
 
-pub fn generate_period_graph(points: &[GraphPoint]) -> Result<Option<String>> {
-    if points.len() < 2 {
+pub fn generate_period_graph(series: &PeriodGraphSeries) -> Result<Option<String>> {
+    if series.power_pts.is_empty() && series.import_pts.is_empty() && series.export_pts.is_empty() {
         return Ok(None);
     }
     ensure_fonts_registered();
@@ -136,40 +257,24 @@ pub fn generate_period_graph(points: &[GraphPoint]) -> Result<Option<String>> {
     let height: u32 = 800;
     let mut buf = vec![255u8; (width * height * 3) as usize];
 
-    let x_min = points.first().unwrap().timestamp.and_utc().timestamp();
-    let mut x_max = points.last().unwrap().timestamp.and_utc().timestamp();
-    if x_max <= x_min {
-        x_max = x_min + 60;
-    }
+    let x_min = series.x_min;
+    let x_max = series.x_max.max(x_min + 60);
 
-    let power_raw: Vec<(i64, f64)> = points
-        .iter()
-        .map(|p| (p.timestamp.and_utc().timestamp(), p.active_power_w))
-        .collect();
-    let import_raw: Vec<(i64, f64)> = points
-        .iter()
-        .map(|p| (p.timestamp.and_utc().timestamp(), p.total_power_import_kwh))
-        .collect();
-    let export_raw: Vec<(i64, f64)> = points
-        .iter()
-        .map(|p| (p.timestamp.and_utc().timestamp(), p.total_power_export_kwh))
-        .collect();
-
-    let power_pts = decimate_series(&power_raw, 900);
-    let import_pts = decimate_series(&import_raw, 900);
-    let export_pts = decimate_series(&export_raw, 900);
-
-    let (p_min, p_max) = power_pts
+    let (p_min, p_max) = series
+        .power_pts
         .iter()
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(_, v)| {
             (lo.min(v), hi.max(v))
         });
     let (p_y_lo, p_y_hi) = safe_range(p_min, p_max, true);
 
-    let (e_min, e_max) = import_pts.iter().chain(export_pts.iter()).fold(
-        (f64::INFINITY, f64::NEG_INFINITY),
-        |(lo, hi), &(_, v)| (lo.min(v), hi.max(v)),
-    );
+    let (e_min, e_max) = series
+        .import_pts
+        .iter()
+        .chain(series.export_pts.iter())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(_, v)| {
+            (lo.min(v), hi.max(v))
+        });
     let (e_y_lo, e_y_hi) = safe_range(e_min, e_max, false);
 
     {
@@ -188,7 +293,9 @@ pub fn generate_period_graph(points: &[GraphPoint]) -> Result<Option<String>> {
         let mut chart1 = ChartBuilder::on(&upper)
             .caption(
                 "Actief Vermogen Over Tijd",
-                ("sans-serif", 20, FontStyle::Bold).into_font().color(&text_color),
+                ("sans-serif", 20, FontStyle::Bold)
+                    .into_font()
+                    .color(&text_color),
             )
             .margin(16)
             .margin_bottom(12)
@@ -202,30 +309,36 @@ pub fn generate_period_graph(points: &[GraphPoint]) -> Result<Option<String>> {
             .configure_mesh()
             .x_labels(10)
             .y_labels(6)
-            .x_label_formatter(&|x| format_ts_dd_mm(*x))
+            .x_label_formatter(&|x| format_ts_dd_mm_amsterdam(*x))
             .y_label_formatter(&|y| format!("{:.0}", y))
             .y_desc("Vermogen (W)")
-            .axis_desc_style(("sans-serif", 14, FontStyle::Bold).into_font().color(&text_color))
+            .axis_desc_style(
+                ("sans-serif", 14, FontStyle::Bold)
+                    .into_font()
+                    .color(&text_color),
+            )
             .label_style(("sans-serif", 12).into_font().color(&text_color))
             .light_line_style(TRANSPARENT)
             .bold_line_style(grid_color.mix(0.6))
             .draw()?;
 
         chart1.draw_series(AreaSeries::new(
-            power_pts.iter().copied(),
+            series.power_pts.iter().copied(),
             0.0,
             blue.mix(0.28),
         ))?;
         chart1.draw_series(LineSeries::new(
-            power_pts.iter().copied(),
-            blue.stroke_width(2),
+            series.power_pts.iter().copied(),
+            blue.stroke_width(1),
         ))?;
 
         // Plot 2: Cumulative import / export
         let mut chart2 = ChartBuilder::on(&lower)
             .caption(
                 "Cumulatieve Elektriciteit Import/Export",
-                ("sans-serif", 20, FontStyle::Bold).into_font().color(&text_color),
+                ("sans-serif", 20, FontStyle::Bold)
+                    .into_font()
+                    .color(&text_color),
             )
             .margin(16)
             .margin_top(12)
@@ -239,11 +352,15 @@ pub fn generate_period_graph(points: &[GraphPoint]) -> Result<Option<String>> {
             .configure_mesh()
             .x_labels(10)
             .y_labels(6)
-            .x_label_formatter(&|x| format_ts_dd_mm(*x))
+            .x_label_formatter(&|x| format_ts_dd_mm_amsterdam(*x))
             .y_label_formatter(&|y| format!("{:.0}", y))
             .x_desc("Datum")
             .y_desc("Cumulatief (kWh)")
-            .axis_desc_style(("sans-serif", 14, FontStyle::Bold).into_font().color(&text_color))
+            .axis_desc_style(
+                ("sans-serif", 14, FontStyle::Bold)
+                    .into_font()
+                    .color(&text_color),
+            )
             .label_style(("sans-serif", 12).into_font().color(&text_color))
             .light_line_style(TRANSPARENT)
             .bold_line_style(grid_color.mix(0.6))
@@ -251,7 +368,7 @@ pub fn generate_period_graph(points: &[GraphPoint]) -> Result<Option<String>> {
 
         chart2
             .draw_series(LineSeries::new(
-                import_pts.iter().copied(),
+                series.import_pts.iter().copied(),
                 red.stroke_width(2),
             ))?
             .label("Import (kWh)")
@@ -259,7 +376,7 @@ pub fn generate_period_graph(points: &[GraphPoint]) -> Result<Option<String>> {
 
         chart2
             .draw_series(LineSeries::new(
-                export_pts.iter().copied(),
+                series.export_pts.iter().copied(),
                 green.stroke_width(2),
             ))?
             .label("Export (kWh)")
@@ -294,14 +411,15 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
     let n = monthly_data.len();
     let labels: Vec<&'static str> = monthly_data
         .iter()
-        .map(|m| month_abbrev(m.timestamp.month()))
+        .map(|m| {
+            let ams = Utc.from_utc_datetime(&m.timestamp).with_timezone(&Amsterdam);
+            month_abbrev(ams.month())
+        })
         .collect();
 
-    let elec_max = monthly_data
-        .iter()
-        .fold(0.0f64, |acc, m| {
-            acc.max(m.electricity_consumed).max(m.electricity_produced)
-        });
+    let elec_max = monthly_data.iter().fold(0.0f64, |acc, m| {
+        acc.max(m.electricity_consumed).max(m.electricity_produced)
+    });
     let (_, elec_y_hi) = safe_range(0.0, elec_max, true);
     let elec_y_hi = (elec_y_hi * 1.12).max(10.0);
 
@@ -331,7 +449,9 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
         let mut chart1 = ChartBuilder::on(&upper)
             .caption(
                 &title1,
-                ("sans-serif", 20, FontStyle::Bold).into_font().color(&text_color),
+                ("sans-serif", 20, FontStyle::Bold)
+                    .into_font()
+                    .color(&text_color),
             )
             .margin(16)
             .margin_bottom(12)
@@ -356,7 +476,11 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
             })
             .y_label_formatter(&|y| format!("{:.0}", y))
             .y_desc("Elektriciteit (kWh)")
-            .axis_desc_style(("sans-serif", 14, FontStyle::Bold).into_font().color(&text_color))
+            .axis_desc_style(
+                ("sans-serif", 14, FontStyle::Bold)
+                    .into_font()
+                    .color(&text_color),
+            )
             .label_style(("sans-serif", 12).into_font().color(&text_color))
             .light_line_style(TRANSPARENT)
             .bold_line_style(grid_color.mix(0.6))
@@ -364,7 +488,6 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
 
         let bar_w = 0.35f64;
 
-        // Consumed bars
         chart1
             .draw_series(monthly_data.iter().enumerate().map(|(i, m)| {
                 let cx = i as f64;
@@ -378,7 +501,6 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
                 Rectangle::new([(x, y - 5), (x + 16, y + 5)], red.mix(0.85).filled())
             });
 
-        // Produced bars
         chart1
             .draw_series(monthly_data.iter().enumerate().map(|(i, m)| {
                 let cx = i as f64;
@@ -392,7 +514,6 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
                 Rectangle::new([(x, y - 5), (x + 16, y + 5)], green.mix(0.85).filled())
             });
 
-        // Value labels on consumption bars
         let label_font = ("sans-serif", 11).into_font().color(&text_color);
         chart1.draw_series(monthly_data.iter().enumerate().filter_map(|(i, m)| {
             if m.electricity_consumed > 0.0 {
@@ -424,7 +545,9 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
         let mut chart2 = ChartBuilder::on(&lower)
             .caption(
                 &title2,
-                ("sans-serif", 20, FontStyle::Bold).into_font().color(&text_color),
+                ("sans-serif", 20, FontStyle::Bold)
+                    .into_font()
+                    .color(&text_color),
             )
             .margin(16)
             .margin_top(12)
@@ -450,7 +573,11 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
             .y_label_formatter(&|y| format!("{:.0}", y))
             .x_desc("Maand")
             .y_desc("Gas (m³)")
-            .axis_desc_style(("sans-serif", 14, FontStyle::Bold).into_font().color(&text_color))
+            .axis_desc_style(
+                ("sans-serif", 14, FontStyle::Bold)
+                    .into_font()
+                    .color(&text_color),
+            )
             .label_style(("sans-serif", 12).into_font().color(&text_color))
             .light_line_style(TRANSPARENT)
             .bold_line_style(grid_color.mix(0.6))
@@ -488,13 +615,31 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
     Ok(Some(encode_rgb_to_png_base64(width, height, &buf)?))
 }
 
-#[allow(dead_code)]
-fn _assert_timestamp_type(_: NaiveDateTime) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{Duration, NaiveDate};
+
+    #[test]
+    fn streaming_decimator_bounds_memory_and_preserves_peaks() {
+        let start = 1_700_000_000i64;
+        let end = start + 525_600 * 60;
+        let mut dec = StreamingSeriesDecimator::new(start, end, 900);
+        for i in 0..525_600i64 {
+            let v = if i == 123_456 {
+                9999.0
+            } else if i == 300_000 {
+                -4200.0
+            } else {
+                500.0
+            };
+            dec.push(start + i * 60, v);
+        }
+        let pts = dec.finish();
+        assert!(pts.len() <= 1800);
+        assert!(pts.iter().any(|&(_, v)| (v - 9999.0).abs() < 1e-6));
+        assert!(pts.iter().any(|&(_, v)| (v + 4200.0).abs() < 1e-6));
+    }
 
     #[test]
     fn generates_valid_period_png() {
@@ -502,34 +647,38 @@ mod tests {
             .unwrap()
             .and_hms_opt(0, 0, 0)
             .unwrap();
-        let pts: Vec<GraphPoint> = (0..120)
-            .map(|i| GraphPoint {
-                timestamp: base + Duration::hours(i),
-                active_power_w: 500.0 + (i as f64 * 17.0) % 1500.0,
-                total_power_import_kwh: 17000.0 + i as f64 * 0.8,
-                total_power_export_kwh: 10000.0 + i as f64 * 0.1,
-                total_gas_m3: 5500.0 + i as f64 * 0.05,
-            })
-            .collect();
-
-        let b64 = generate_period_graph(&pts).unwrap().unwrap();
+        let start_ts = base.and_utc().timestamp();
+        let end_ts = (base + Duration::hours(120)).and_utc().timestamp();
+        let mut acc = PeriodGraphAccumulator::new(start_ts, end_ts);
+        for i in 0..120 {
+            let ts = (base + Duration::hours(i)).and_utc().timestamp();
+            acc.push(
+                ts,
+                Some(500.0 + (i as f64 * 17.0) % 1500.0),
+                Some(17000.0 + i as f64 * 0.8),
+                Some(10000.0 + i as f64 * 0.1),
+            );
+        }
+        let series = acc.finish().unwrap();
+        let b64 = generate_period_graph(&series).unwrap().unwrap();
         let decoded = BASE64.decode(&b64).unwrap();
         assert_eq!(&decoded[..8], b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]
-    fn generates_valid_yearly_png() {
+    fn generates_valid_yearly_png_from_utc_amsterdam_buckets() {
         let totals: Vec<MonthlyTotal> = (1..=11)
-            .map(|m| MonthlyTotal {
-                timestamp: NaiveDate::from_ymd_opt(2026, m, 1)
-                    .unwrap()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap(),
-                electricity_consumed: 400.0 + m as f64 * 20.0,
-                consumed_t1: 200.0,
-                consumed_t2: 200.0,
-                electricity_produced: 50.0,
-                gas_consumed: 25.0 + m as f64,
+            .map(|m| {
+                // Simulate QuestDB ALIGN TO CALENDAR TIME ZONE 'Europe/Amsterdam' UTC buckets
+                let ams = Amsterdam.with_ymd_and_hms(2026, m, 1, 0, 0, 0).unwrap();
+                MonthlyTotal {
+                    timestamp: ams.with_timezone(&Utc).naive_utc(),
+                    electricity_consumed: 400.0 + m as f64 * 20.0,
+                    consumed_t1: 200.0,
+                    consumed_t2: 200.0,
+                    electricity_produced: 50.0,
+                    gas_consumed: 25.0 + m as f64,
+                }
             })
             .collect();
 
