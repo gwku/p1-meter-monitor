@@ -196,12 +196,21 @@ impl QuestDbClient {
 
     pub async fn init_database(&mut self) -> Result<()> {
         let client = self.ensure_connected().await?;
-        timeout(QUERY_TIMEOUT, client.batch_execute(CREATE_TABLE_SQL))
-            .await
-            .context("Timed out initializing QuestDB table")?
-            .context("Database initialization failed")?;
-        info!("✓ Database table initialized");
-        Ok(())
+        let res = timeout(QUERY_TIMEOUT, client.batch_execute(CREATE_TABLE_SQL)).await;
+        match res {
+            Ok(Ok(())) => {
+                info!("✓ Database table initialized");
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                self.invalidate();
+                Err(e).context("Database initialization failed")
+            }
+            Err(_) => {
+                self.invalidate();
+                anyhow::bail!("Timed out initializing QuestDB table")
+            }
+        }
     }
 
     pub async fn insert_record(&mut self, rec: &MeterRecord) -> Result<()> {
