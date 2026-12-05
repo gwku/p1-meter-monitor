@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+body { font-family: Arial, sans-serif; color: #333; background-color: #f5f5f5; margin: 0; padding: 20px; }
+.container { max-width: 700px; margin: 0 auto; background-color: white; padding: 30px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+h1 { color: #2c5aa0; border-bottom: 3px solid #2c5aa0; padding-bottom: 10px; margin-top: 0; }
+h2 { color: #2c5aa0; margin-top: 25px; margin-bottom: 15px; font-size: 18px; }
+.period-box { background-color: #e8f0fe; padding: 15px; border-radius: 5px; margin: 20px 0; text-align: center; font-size: 16px; font-weight: bold; }
+table { width: 100%; border-collapse: collapse; margin: 15px 0; }
+td { padding: 8px 12px; border-bottom: 1px solid #e0e0e0; }
+td:first-child { font-weight: 500; width: 50%; }
+td:last-child { text-align: right; font-weight: bold; color: #2c5aa0; }
+.indent { padding-left: 30px !important; font-weight: normal; font-size: 14px; }
+.section { background-color: #f8f9fa; padding: 20px; border-radius: 5px; margin: 20px 0; }
+.current-readings { background-color: #e8f5e9; }
+.highlight { background-color: #fff9e6; font-weight: bold; }
+.footer { margin-top: 30px; padding-top: 20px; border-top: 2px solid #e0e0e0; color: #666; font-size: 12px; }
+.meter-info { background-color: #f0f0f0; padding: 15px; border-radius: 5px; margin: 20px 0; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="container">
+<h1>📊 P1 Meter {{ report_title }}</h1>
+<p>Beste administratie,</p>
+<p>Hierbij het {{ report_type }} van de P1 meter.</p>
+
+<div class="period-box">
+PERIODE: {{ period_start }} t/m {{ period_end }}
+</div>
+
+<div class="section">
+<h2>⚡ Verbruik deze periode</h2>
+<table>
+<tr><td>Elektriciteit verbruikt</td><td>{{ electricity_consumed }} kWh{% if let Some(cmp) = prev_month_comparison %}{% if cmp.electricity_consumed > 0.0 %}<span style="color: {% if cmp.electricity_consumed_diff > 0.0 %}#d32f2f{% else %}#388e3c{% endif %}; font-size: 12px; font-weight: normal;"> ({{ cmp.electricity_consumed_diff_percent }}%)</span>{% endif %}{% endif %}</td></tr>
+<tr><td class="indent">Normaaltarief</td><td>{{ consumed_t1 }} kWh</td></tr>
+<tr><td class="indent">Daltarief</td><td>{{ consumed_t2 }} kWh</td></tr>
+<tr><td>Elektriciteit geleverd</td><td>{{ electricity_produced }} kWh</td></tr>
+<tr class="highlight"><td>Netto verbruik</td><td>{{ net_consumption }} kWh</td></tr>
+<tr><td>&nbsp;</td><td>&nbsp;</td></tr>
+<tr><td>Gas verbruikt</td><td>{{ gas_consumed }} m³{% if let Some(cmp) = prev_month_comparison %}{% if cmp.gas_consumed > 0.0 %}<span style="color: {% if cmp.gas_consumed_diff > 0.0 %}#d32f2f{% else %}#388e3c{% endif %}; font-size: 12px; font-weight: normal;"> ({{ cmp.gas_consumed_diff_percent }}%)</span>{% endif %}{% endif %}</td></tr>
+<tr><td>&nbsp;</td><td>&nbsp;</td></tr>
+<tr><td>Gemiddeld vermogen</td><td>{{ avg_power }} W</td></tr>
+<tr><td>Piek vermogen</td><td>{{ peak_power }} W</td></tr>
+{% if is_monthly %}
+<tr><td colspan="2" bgcolor="#fff3cd" style="padding: 15px 12px; margin-top: 15px; background-color: #fff3cd; border-top: 3px solid #ffc107; border-bottom: 3px solid #ffc107; font-size: 13px;">
+{% if let Some(cmp) = prev_month_comparison %}
+<strong style="color: #2c5aa0;">📊 Vergelijking met vorige maand:</strong><br>
+{% if cmp.electricity_consumed_diff != 0.0 %}
+Elektriciteit: {% if cmp.electricity_consumed_diff > 0.0 %}+{% endif %}{{ cmp.electricity_consumed_diff_str }} kWh ({% if cmp.electricity_consumed_diff > 0.0 %}+{% endif %}{{ cmp.electricity_consumed_diff_percent }}%)<br>
+{% endif %}
+{% if cmp.gas_consumed_diff != 0.0 %}
+Gas: {% if cmp.gas_consumed_diff > 0.0 %}+{% endif %}{{ cmp.gas_consumed_diff_str }} m³ ({% if cmp.gas_consumed_diff > 0.0 %}+{% endif %}{{ cmp.gas_consumed_diff_percent }}%)
+{% endif %}
+{% else %}
+<strong style="color: #856404; font-size: 14px;">⚠️ Vergelijking met vorige maand:</strong><br>
+<span style="color: #856404;">Geen gegevens beschikbaar voor de vorige maand. De vergelijking wordt getoond zodra er gegevens voor twee opeenvolgende maanden beschikbaar zijn.</span>
+{% endif %}
+</td></tr>
+{% endif %}
+</table>
+</div>
+
+{% if let Some(graph) = graph_image %}
+<div class="section">
+<h2>📈 Verbruik Grafiek - Deze Periode</h2>
+<div style="text-align: center; margin: 20px 0;">
+<img src="data:image/png;base64,{{ graph }}" alt="Verbruik Grafiek" style="max-width: 100%; height: auto; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);" />
+</div>
+</div>
+{% endif %}
+
+{% if let Some(ygraph) = yearly_graph_image %}
+<div class="section">
+<h2>📊 Maandelijks Overzicht - Dit Jaar</h2>
+<div style="text-align: center; margin: 20px 0;">
+<img src="data:image/png;base64,{{ ygraph }}" alt="Jaarlijks Overzicht" style="max-width: 100%; height: auto; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);" />
+</div>
+</div>
+{% endif %}
+
+<div class="section current-readings">
+<h2>📍 Huidige meterstanden (nu op de meter)</h2>
+<table>
+<tr><td><strong>Elektriciteit import</strong></td><td><strong>{{ live_import }} kWh</strong></td></tr>
+<tr><td class="indent">Normaaltarief</td><td>{{ live_import_t1 }} kWh</td></tr>
+<tr><td class="indent">Daltarief</td><td>{{ live_import_t2 }} kWh</td></tr>
+<tr><td>&nbsp;</td><td>&nbsp;</td></tr>
+<tr><td><strong>Elektriciteit export</strong></td><td><strong>{{ live_export }} kWh</strong></td></tr>
+<tr><td class="indent">Normaaltarief</td><td>{{ live_export_t1 }} kWh</td></tr>
+<tr><td class="indent">Daltarief</td><td>{{ live_export_t2 }} kWh</td></tr>
+<tr><td>&nbsp;</td><td>&nbsp;</td></tr>
+<tr><td><strong>Gas totaal</strong></td><td><strong>{{ live_gas }} m³</strong></td></tr>
+<tr><td>&nbsp;</td><td>&nbsp;</td></tr>
+<tr class="highlight"><td>Huidig vermogen</td><td>{{ live_power }} W</td></tr>
+</table>
+</div>
+
+<div class="meter-info">
+<strong>Meter:</strong> {{ meter_model }}<br>
+<strong>Meter ID:</strong> {{ unique_id }}<br>
+<strong>Datapunten:</strong> {{ total_records }} metingen
+</div>
+
+{% if has_csv_attachment %}
+<p><strong>📎 Bijgesloten:</strong> Gedetailleerde CSV met alle metingen</p>
+{% endif %}
+
+<div class="footer">
+<p>Met vriendelijke groet,<br>
+<strong>P1 Meter Systeem</strong></p>
+<p style="font-size: 11px; color: #999;">Dit is een automatisch gegenereerd rapport.</p>
+</div>
+
+</div>
+</body>
+</html>

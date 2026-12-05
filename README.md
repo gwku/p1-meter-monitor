@@ -119,10 +119,11 @@ SAMPLE BY 1d;
 │   ├── collector.rs            polls the P1 API, writes to QuestDB
 │   ├── reporter.rs             period stats, CSV export, report orchestration
 │   ├── charts.rs               pure-Rust PNG chart generation (plotters)
-│   ├── templates.rs            Dutch HTML email templates
+│   ├── templates.rs            Dutch HTML email templates (Askama)
 │   ├── email.rs                async SMTP delivery (lettre + rustls)
 │   ├── scheduler.rs            async Tokio interval and monthly/weekly cron scheduler
-│   └── logging.rs              stdout + rotating file logger in Europe/Amsterdam time
+│   └── logging.rs              stdout + daily rotating file logger (tracing-appender)
+├── templates/                  compile-time Askama HTML email templates
 ├── assets/fonts/               embedded DejaVu Sans fonts for chart rendering
 ├── scripts/                    QuestDB backup and restore helpers
 ├── docs/                       backup and restore guide
