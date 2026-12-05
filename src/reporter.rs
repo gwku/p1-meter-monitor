@@ -520,17 +520,20 @@ impl P1Reporter {
                         None
                     }
                 };
-                let curr_res = if let Some(override_end) = win.current_override_end {
+                let (prev_res, curr_res) = if let Some(override_end) = win.current_override_end {
                     let override_end_utc = override_end.with_timezone(&Utc).naive_utc();
                     match self.db.get_period_stats(start_utc, override_end_utc).await {
-                        Ok(s) => Some(s),
+                        Ok(s) => (prev_res, Some(s)),
                         Err(e) => {
-                            warn!("Could not get equal-window current stats: {:#}", e);
-                            None
+                            warn!(
+                                "Could not get equal-window current stats ({:#}); omitting previous-month comparison",
+                                e
+                            );
+                            (None, None)
                         }
                     }
                 } else {
-                    None
+                    (prev_res, None)
                 };
                 timings.prev_stats_ms = t.elapsed().as_secs_f64() * 1000.0;
                 (prev_res, curr_res)
@@ -584,7 +587,16 @@ impl P1Reporter {
 
             let csv = if row_count > 0 && !csv_exceeded_limit {
                 if let Some(wtr) = csv_writer {
-                    Some(wtr.into_inner()?)
+                    let bytes = wtr.into_inner()?;
+                    if bytes.len() <= MAX_EMAIL_CSV_BYTES {
+                        Some(bytes)
+                    } else {
+                        warn!(
+                            "CSV attachment exceeded {} MiB email limit after final flush; omitting CSV attachment (use --csv-only --output <path> for full export)",
+                            MAX_EMAIL_CSV_BYTES / (1024 * 1024)
+                        );
+                        None
+                    }
                 } else {
                     None
                 }

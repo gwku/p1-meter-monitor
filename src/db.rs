@@ -211,9 +211,13 @@ impl QuestDbClient {
                 warn!("Table does not exist, attempting to create...");
                 self.invalidate();
                 self.init_database().await?;
-                self.execute_insert_on_current(rec)
-                    .await
-                    .map_err(InsertError::into_anyhow)
+                match self.execute_insert_on_current(rec).await {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        self.invalidate();
+                        Err(err.into_anyhow())
+                    }
+                }
             }
             Err(err) => {
                 // Never retry after an I/O or protocol failure on an in-flight INSERT
