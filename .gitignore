@@ -1,6 +1,4 @@
-__pycache__/
-*.py[cod]
-*$py.class
+/target
 .env
 *.log
 output/
@@ -14,4 +12,3 @@ backups/
 # Local tooling / OS
 .serena/
 .DS_Store
-

@@ -29,20 +29,9 @@ if ! docker ps --format '{{.Names}}' | grep -q "^${QUESTDB_CONTAINER}$"; then
 fi
 
 # Create checkpoint (ensures data consistency)
-# Using PostgreSQL protocol via p1-meter-monitor container (has Python + psycopg2)
+# Using PostgreSQL protocol via p1-meter-monitor container
 echo "Creating QuestDB checkpoint..."
-if docker exec "${MONITOR_CONTAINER}" python3 -c "
-import psycopg2
-try:
-    conn = psycopg2.connect(host='questdb', port=8812, user='admin', password='quest', database='qdb', connect_timeout=5)
-    with conn.cursor() as cur:
-        cur.execute('CHECKPOINT CREATE;')
-        conn.commit()
-    conn.close()
-    exit(0)
-except Exception as e:
-    exit(1)
-" > /dev/null 2>&1; then
+if docker exec "${MONITOR_CONTAINER}" p1-meter-monitor checkpoint create > /dev/null 2>&1; then
     echo "✓ Checkpoint created (via PostgreSQL protocol)"
     CHECKPOINT_CREATED=true
 else
@@ -74,25 +63,14 @@ docker run --rm \
 # regardless of whether the copy operation succeeded or failed!"
 if [ "$CHECKPOINT_CREATED" = true ]; then
     echo "Releasing checkpoint..."
-    if docker exec "${MONITOR_CONTAINER}" python3 -c "
-import psycopg2
-try:
-    conn = psycopg2.connect(host='questdb', port=8812, user='admin', password='quest', database='qdb', connect_timeout=5)
-    with conn.cursor() as cur:
-        cur.execute('CHECKPOINT RELEASE;')
-        conn.commit()
-    conn.close()
-    exit(0)
-except Exception as e:
-    exit(1)
-" > /dev/null 2>&1; then
+    if docker exec "${MONITOR_CONTAINER}" p1-meter-monitor checkpoint release > /dev/null 2>&1; then
         echo "✓ Checkpoint released (via PostgreSQL protocol)"
     elif docker exec "${QUESTDB_CONTAINER}" curl -s -G "http://localhost:9000/exec" --data-urlencode "query=CHECKPOINT RELEASE" > /dev/null 2>&1; then
         echo "✓ Checkpoint released (via HTTP API)"
     else
         echo "⚠ ERROR: Could not release checkpoint!"
         echo "  QuestDB may remain in checkpoint mode. Manual intervention required."
-        echo "  Try manually: docker exec ${MONITOR_CONTAINER} python3 -c \"import psycopg2; conn = psycopg2.connect(host='questdb', port=8812, user='admin', password='quest', database='qdb'); cur = conn.cursor(); cur.execute('CHECKPOINT RELEASE;'); conn.commit(); conn.close()\""
+        echo "  Try manually: docker exec ${MONITOR_CONTAINER} p1-meter-monitor checkpoint release"
         exit 1
     fi
 fi
@@ -111,4 +89,3 @@ fi
 echo "=========================================="
 echo "Backup completed successfully: $(date)"
 echo "=========================================="
-

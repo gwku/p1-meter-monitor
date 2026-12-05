@@ -1,13 +1,10 @@
 **/.git
-**/__pycache__
-**/*.pyc
-**/*.pyo
-**/*.pyd
-.Python
+**/target
 **/.DS_Store
 *.log
 .env
 README.md
+docs/
 output/
 logs/
-
+backups/

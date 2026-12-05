@@ -1,0 +1,36 @@
+[package]
+name = "p1-meter-monitor"
+version = "1.0.0"
+edition = "2021"
+description = "Collects readings from a Dutch P1 smart meter, stores them in QuestDB, and emails periodic consumption reports."
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+dotenvy = "0.15"
+html-escape = "0.2"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "builder", "smtp-transport", "hostname"] }
+plotters = { version = "0.3", default-features = false, features = ["bitmap_backend", "ab_glyph", "line_series", "area_series", "histogram", "chrono"] }
+png = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "signal", "time", "net", "fs"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,29 +1,22 @@
-FROM python:3.11-slim
+FROM rust:1.93-alpine AS builder
 
-# Install dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache musl-dev
 
-# Set working directory
-WORKDIR /app
+WORKDIR /build
 
-# Copy requirements
-COPY requirements.txt .
+COPY Cargo.toml Cargo.lock ./
+COPY assets ./assets
+COPY src ./src
 
-# Install Python packages
-RUN pip install --no-cache-dir -r requirements.txt
+RUN cargo build --release --locked
 
-# Copy application package
-COPY p1monitor/ ./p1monitor/
+FROM alpine:3.21
 
-# Create log and output directories
-RUN mkdir -p /var/log /output
+RUN apk add --no-cache ca-certificates tzdata \
+    && mkdir -p /var/log /output
 
-# Set timezone
 ENV TZ=Europe/Amsterdam
-RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 
-# Run application
-CMD ["python", "-u", "-m", "p1monitor"]
+COPY --from=builder /build/target/release/p1-meter-monitor /usr/local/bin/p1-meter-monitor
 
+CMD ["p1-meter-monitor"]
