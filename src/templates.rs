@@ -10,6 +10,9 @@ pub struct MonthlyHtmlOptions<'a> {
     pub graph_image: Option<&'a str>,
     pub yearly_graph_image: Option<&'a str>,
     pub prev_month_stats: Option<&'a PeriodStats>,
+    /// Optional equal-duration current-period stats used for previous-month comparison
+    /// (when a month-to-date window exceeds the previous month's total duration).
+    pub comparison_current_stats: Option<&'a PeriodStats>,
     pub report_title: &'a str,
     pub report_type: &'a str,
     pub is_monthly: bool,
@@ -115,19 +118,23 @@ pub fn generate_monthly_html(
 ) -> String {
     let net_consumption = round_decimals(stats.electricity_consumed - stats.electricity_produced, 2);
 
+    let cmp_current = opts.comparison_current_stats.unwrap_or(stats);
     let prev_month_comparison = if opts.is_monthly {
         opts.prev_month_stats.and_then(|prev| {
             if prev.total_records > 0 && (prev.electricity_consumed > 0.0 || prev.gas_consumed > 0.0)
             {
-                let elec_diff =
-                    round_decimals(stats.electricity_consumed - prev.electricity_consumed, 2);
+                let elec_diff = round_decimals(
+                    cmp_current.electricity_consumed - prev.electricity_consumed,
+                    2,
+                );
                 let elec_pct = if prev.electricity_consumed > 0.0 {
                     Some(fmt_percent(elec_diff / prev.electricity_consumed * 100.0))
                 } else {
                     None
                 };
 
-                let gas_diff = round_decimals(stats.gas_consumed - prev.gas_consumed, 2);
+                let gas_diff =
+                    round_decimals(cmp_current.gas_consumed - prev.gas_consumed, 2);
                 let gas_pct = if prev.gas_consumed > 0.0 {
                     Some(fmt_percent(gas_diff / prev.gas_consumed * 100.0))
                 } else {
@@ -247,6 +254,7 @@ mod tests {
                 graph_image: Some("AAAA"),
                 yearly_graph_image: Some("BBBB"),
                 prev_month_stats: Some(&prev),
+                comparison_current_stats: None,
                 report_title: "Maandoverzicht",
                 report_type: "maandoverzicht",
                 is_monthly: true,
@@ -279,6 +287,7 @@ mod tests {
                 graph_image: None,
                 yearly_graph_image: None,
                 prev_month_stats: Some(&prev),
+                comparison_current_stats: None,
                 report_title: "Maandoverzicht",
                 report_type: "maandoverzicht",
                 is_monthly: true,
@@ -301,6 +310,7 @@ mod tests {
                 graph_image: None,
                 yearly_graph_image: None,
                 prev_month_stats: None,
+                comparison_current_stats: None,
                 report_title: "Maandoverzicht",
                 report_type: "maandoverzicht",
                 is_monthly: true,

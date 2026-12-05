@@ -27,7 +27,7 @@ impl EmailSender {
         &self,
         subject: &str,
         html_content: &str,
-        csv_attachment: Option<(&str, &str)>,
+        csv_attachment: Option<(&str, Vec<u8>)>,
     ) -> Result<()> {
         let from_mailbox = Mailbox::new(
             Some(self.config.smtp_from_name.clone()),
@@ -49,12 +49,13 @@ impl EmailSender {
             .header(ContentType::TEXT_HTML)
             .body(html_content.to_string());
 
-        let email = if let Some((csv_filename, csv_content)) = csv_attachment {
+        let attached_name = csv_attachment.as_ref().map(|(name, _)| name.to_string());
+
+        let email = if let Some((csv_filename, csv_bytes)) = csv_attachment {
             let csv_ct: ContentType = "text/csv; charset=utf-8"
                 .parse()
                 .expect("valid content type");
-            let attachment = Attachment::new(csv_filename.to_string())
-                .body(csv_content.as_bytes().to_vec(), csv_ct);
+            let attachment = Attachment::new(csv_filename.to_string()).body(csv_bytes, csv_ct);
             builder
                 .multipart(MultiPart::mixed().singlepart(html_part).singlepart(attachment))
                 .context("Failed to build multipart email message")?
@@ -118,7 +119,7 @@ impl EmailSender {
             )
         };
         info!("✓ Email sent to {} recipient(s): {}", count, recipients_str);
-        if let Some((csv_filename, _)) = csv_attachment {
+        if let Some(csv_filename) = attached_name {
             info!("  - CSV attached: {}", csv_filename);
         }
 

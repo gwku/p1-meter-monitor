@@ -94,12 +94,20 @@ async fn drain_or_abort(handles: Vec<(&'static str, JoinHandle<()>)>, deadline: 
 }
 
 pub async fn run_daemon(config: AppConfig) -> Result<()> {
-    // Register SIGINT/SIGTERM handlers BEFORE any startup network I/O so signals during
-    // QuestDB initialization still trigger a clean, bounded shutdown.
+    // Synchronously register OS signal handlers BEFORE spawning or performing any startup I/O
+    // so SIGINT/SIGTERM during QuestDB initialization cannot race ahead of handler installation.
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(unix)]
+    let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let signal_tx = shutdown_tx.clone();
     tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
+        #[cfg(unix)]
+        wait_for_registered_signals(sigterm, sigint).await;
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
         let _ = signal_tx.send(true);
     });
 
@@ -258,28 +266,33 @@ pub async fn run_daemon(config: AppConfig) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+#[cfg(unix)]
+async fn wait_for_registered_signals(
+    mut sigterm: Option<tokio::signal::unix::Signal>,
+    mut sigint: Option<tokio::signal::unix::Signal>,
+) {
+    let term_fut = async {
+        match sigterm.as_mut() {
+            Some(s) => {
+                s.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
     };
-
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        } else {
-            std::future::pending::<()>().await;
+    let int_fut = async {
+        match sigint.as_mut() {
+            Some(s) => {
+                s.recv().await;
+            }
+            None => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     };
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
     tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
+        _ = term_fut => {}
+        _ = int_fut => {}
     }
 }
 

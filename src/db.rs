@@ -205,8 +205,7 @@ impl QuestDbClient {
     }
 
     pub async fn insert_record(&mut self, rec: &MeterRecord) -> Result<()> {
-        let exec_res = self.execute_insert_on_current(rec).await;
-        match exec_res {
+        match self.execute_insert_on_current(rec).await {
             Ok(()) => Ok(()),
             Err(InsertError::UndefinedTable) => {
                 warn!("Table does not exist, attempting to create...");
@@ -216,28 +215,10 @@ impl QuestDbClient {
                     .await
                     .map_err(InsertError::into_anyhow)
             }
-            Err(InsertError::ConnectionClosedBeforeSend(e)) => {
-                debug!(
-                    "Cached QuestDB connection was closed ({}), reconnecting once",
-                    e
-                );
-                self.invalidate();
-                match self.execute_insert_on_current(rec).await {
-                    Ok(()) => Ok(()),
-                    Err(InsertError::UndefinedTable) => {
-                        warn!("Table does not exist, attempting to create...");
-                        self.invalidate();
-                        self.init_database().await?;
-                        self.execute_insert_on_current(rec)
-                            .await
-                            .map_err(InsertError::into_anyhow)
-                    }
-                    Err(err) => Err(err.into_anyhow()),
-                }
-            }
             Err(err) => {
-                // Do not blindly retry ambiguous in-flight errors (could duplicate a committed row),
-                // but drop the cached client so the next poll establishes a clean connection.
+                // Never retry after an I/O or protocol failure on an in-flight INSERT
+                // because QuestDB may already have committed the row. Invalidate the cached
+                // client so the next scheduled poll opens a fresh connection.
                 self.invalidate();
                 Err(err.into_anyhow())
             }
@@ -245,11 +226,6 @@ impl QuestDbClient {
     }
 
     async fn execute_insert_on_current(&mut self, rec: &MeterRecord) -> Result<(), InsertError> {
-        let reused = self
-            .client
-            .as_ref()
-            .map(|c| !c.is_closed())
-            .unwrap_or(false);
         let client = self
             .ensure_connected()
             .await
@@ -276,9 +252,6 @@ impl QuestDbClient {
         match timeout(QUERY_TIMEOUT, client.execute(INSERT_ROW_SQL, &params)).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(pg_err)) if is_undefined_table_err(&pg_err) => Err(InsertError::UndefinedTable),
-            Ok(Err(pg_err)) if reused && pg_err.is_closed() => {
-                Err(InsertError::ConnectionClosedBeforeSend(pg_err.into()))
-            }
             Ok(Err(pg_err)) => Err(InsertError::Other(pg_err.into())),
             Err(_) => Err(InsertError::Other(anyhow::anyhow!(
                 "Timed out inserting reading into QuestDB"
@@ -565,7 +538,6 @@ impl QuestDbClient {
 
 enum InsertError {
     UndefinedTable,
-    ConnectionClosedBeforeSend(anyhow::Error),
     Other(anyhow::Error),
 }
 
@@ -573,7 +545,7 @@ impl InsertError {
     fn into_anyhow(self) -> anyhow::Error {
         match self {
             InsertError::UndefinedTable => anyhow::anyhow!("Table p1_meter_data does not exist"),
-            InsertError::ConnectionClosedBeforeSend(e) | InsertError::Other(e) => e,
+            InsertError::Other(e) => e,
         }
     }
 }

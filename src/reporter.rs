@@ -190,20 +190,50 @@ pub fn calculate_period(period: PeriodPreset, now: DateTime<Tz>) -> PeriodSpec {
     }
 }
 
-/// Computes the previous-month comparison window in Amsterdam time.
-/// - `Monthly`: full preceding month `[prev_start, start)`.
-/// - `MonthToDate`: equivalent elapsed window `[prev_start, min(prev_start + elapsed, start))`.
-pub fn comparison_window(spec: &PeriodSpec) -> Option<(DateTime<Tz>, DateTime<Tz>)> {
+/// Maximum CSV attachment size buffered for email delivery (20 MiB).
+/// Larger exports (e.g. full-year reports) omit the email attachment to stay bounded in RAM
+/// and avoid SMTP size rejections; use `--csv-only --output <path>` to stream full CSV to disk.
+pub const MAX_EMAIL_CSV_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComparisonWindows {
+    pub prev_start: DateTime<Tz>,
+    pub prev_end: DateTime<Tz>,
+    /// When `Some(end)`, the current period's comparison baseline is capped to `[spec.start, end)`
+    /// so both compared windows have identical elapsed duration (e.g. May 31 vs 30-day April).
+    pub current_override_end: Option<DateTime<Tz>>,
+}
+
+/// Computes the previous-month comparison windows in Amsterdam time.
+/// - `Monthly`: full preceding month `[prev_start, spec.start)`.
+/// - `MonthToDate`: identical elapsed duration in both months, capped by the previous month's length.
+pub fn comparison_window(spec: &PeriodSpec) -> Option<ComparisonWindows> {
     match spec.kind {
         ReportKind::Monthly => {
             let prev_start = previous_month_start_amsterdam(spec.start);
-            Some((prev_start, spec.start))
+            Some(ComparisonWindows {
+                prev_start,
+                prev_end: spec.start,
+                current_override_end: None,
+            })
         }
         ReportKind::MonthToDate => {
             let prev_start = previous_month_start_amsterdam(spec.start);
             let elapsed = spec.end.signed_duration_since(spec.start);
-            let prev_end = (prev_start + elapsed).min(spec.start);
-            Some((prev_start, prev_end))
+            let prev_month_len = spec.start.signed_duration_since(prev_start);
+            if elapsed > prev_month_len {
+                Some(ComparisonWindows {
+                    prev_start,
+                    prev_end: spec.start,
+                    current_override_end: Some(spec.start + prev_month_len),
+                })
+            } else {
+                Some(ComparisonWindows {
+                    prev_start,
+                    prev_end: prev_start + elapsed,
+                    current_override_end: None,
+                })
+            }
         }
         ReportKind::Other => None,
     }
@@ -284,7 +314,7 @@ pub struct GeneratedReport {
     pub subject: String,
     pub display_name: String,
     pub html_content: String,
-    pub csv_content: Option<String>,
+    pub csv_content: Option<Vec<u8>>,
     pub csv_filename: String,
     pub stats: PeriodStats,
     pub timings: ReportTimings,
@@ -478,36 +508,51 @@ impl P1Reporter {
 
         let show_comparison = matches!(spec.kind, ReportKind::Monthly | ReportKind::MonthToDate);
 
-        let prev_month_stats = if let Some((prev_start, prev_end)) = comparison_window(spec) {
-            let t = Instant::now();
-            let prev_start_utc = prev_start.with_timezone(&Utc).naive_utc();
-            let prev_end_utc = prev_end.with_timezone(&Utc).naive_utc();
-            let res = match self.db.get_period_stats(prev_start_utc, prev_end_utc).await {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    warn!("Could not get previous month stats: {:#}", e);
+        let (prev_month_stats, comparison_current_stats) =
+            if let Some(win) = comparison_window(spec) {
+                let t = Instant::now();
+                let prev_start_utc = win.prev_start.with_timezone(&Utc).naive_utc();
+                let prev_end_utc = win.prev_end.with_timezone(&Utc).naive_utc();
+                let prev_res = match self.db.get_period_stats(prev_start_utc, prev_end_utc).await {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        warn!("Could not get previous month stats: {:#}", e);
+                        None
+                    }
+                };
+                let curr_res = if let Some(override_end) = win.current_override_end {
+                    let override_end_utc = override_end.with_timezone(&Utc).naive_utc();
+                    match self.db.get_period_stats(start_utc, override_end_utc).await {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            warn!("Could not get equal-window current stats: {:#}", e);
+                            None
+                        }
+                    }
+                } else {
                     None
-                }
+                };
+                timings.prev_stats_ms = t.elapsed().as_secs_f64() * 1000.0;
+                (prev_res, curr_res)
+            } else {
+                (None, None)
             };
-            timings.prev_stats_ms = t.elapsed().as_secs_f64() * 1000.0;
-            res
-        } else {
-            None
-        };
 
         let t = Instant::now();
         let live_data = self.get_live_data().await;
         timings.live_fetch_ms = t.elapsed().as_secs_f64() * 1000.0;
 
-        // Stream rows once: feed O(1)-memory chart decimator and (when requested) CSV buffer.
+        // Stream rows once: feed O(1)-memory chart decimator and (when requested) a size-capped CSV buffer.
         let (csv_content, graph_image) = if include_csv {
             let t_csv = Instant::now();
             let mut acc = PeriodGraphAccumulator::new(
                 start_utc.and_utc().timestamp(),
                 end_utc.and_utc().timestamp(),
             );
-            let mut wtr = csv::WriterBuilder::new().from_writer(Vec::new());
+            let mut csv_writer: Option<csv::Writer<Vec<u8>>> =
+                Some(csv::WriterBuilder::new().from_writer(Vec::new()));
             let mut wrote_header = false;
+            let mut csv_exceeded_limit = false;
 
             let row_count = self
                 .db
@@ -518,22 +563,36 @@ impl P1Reporter {
                         rec.total_power_import_kwh,
                         rec.total_power_export_kwh,
                     );
-                    if !wrote_header {
-                        wtr.write_record(CSV_HEADERS)?;
-                        wrote_header = true;
+                    if let Some(ref mut wtr) = csv_writer {
+                        if !wrote_header {
+                            wtr.write_record(CSV_HEADERS)?;
+                            wrote_header = true;
+                        }
+                        write_csv_record(wtr, &rec)?;
+                        if wtr.get_ref().len() > MAX_EMAIL_CSV_BYTES {
+                            csv_writer = None;
+                            csv_exceeded_limit = true;
+                            warn!(
+                                "CSV attachment exceeded {} MiB email limit; omitting CSV attachment and continuing with HTML report (use --csv-only --output <path> for full export)",
+                                MAX_EMAIL_CSV_BYTES / (1024 * 1024)
+                            );
+                        }
                     }
-                    write_csv_record(&mut wtr, &rec)
+                    Ok(())
                 })
                 .await?;
 
-            let csv = if row_count > 0 {
-                let bytes = wtr.into_inner()?;
-                Some(String::from_utf8(bytes)?)
+            let csv = if row_count > 0 && !csv_exceeded_limit {
+                if let Some(wtr) = csv_writer {
+                    Some(wtr.into_inner()?)
+                } else {
+                    None
+                }
             } else {
                 None
             };
             timings.csv_export_ms = t_csv.elapsed().as_secs_f64() * 1000.0;
-            timings.csv_bytes = csv.as_ref().map(|s| s.len()).unwrap_or(0);
+            timings.csv_bytes = csv.as_ref().map(|b| b.len()).unwrap_or(0);
 
             info!("Generating period graph...");
             let t_graph = Instant::now();
@@ -653,6 +712,7 @@ impl P1Reporter {
                 graph_image: graph_image.as_deref(),
                 yearly_graph_image: yearly_graph_image.as_deref(),
                 prev_month_stats: prev_month_stats.as_ref(),
+                comparison_current_stats: comparison_current_stats.as_ref(),
                 report_title,
                 report_type,
                 is_monthly: show_comparison,
@@ -689,8 +749,7 @@ impl P1Reporter {
         let attachment = if include_csv {
             report
                 .csv_content
-                .as_deref()
-                .map(|c| (report.csv_filename.as_str(), c))
+                .map(|bytes| (report.csv_filename.as_str(), bytes))
         } else {
             None
         };
@@ -825,15 +884,26 @@ mod tests {
         let now = Amsterdam.with_ymd_and_hms(2026, 12, 5, 12, 0, 0).unwrap();
         let spec = calculate_period(PeriodPreset::ThisMonth, now);
         assert_eq!(spec.kind, ReportKind::MonthToDate);
-        let (prev_start, prev_end) = comparison_window(&spec).unwrap();
+        let win = comparison_window(&spec).unwrap();
         assert_eq!(
-            prev_start,
+            win.prev_start,
             Amsterdam.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap()
         );
         assert_eq!(
-            prev_end,
+            win.prev_end,
             Amsterdam.with_ymd_and_hms(2026, 11, 5, 12, 0, 0).unwrap()
         );
+        assert_eq!(win.current_override_end, None);
+
+        // May 31 at 12:00 (30.5 days elapsed) vs April (30 days): both windows capped to 30 days
+        let may31 = Amsterdam.with_ymd_and_hms(2026, 5, 31, 12, 0, 0).unwrap();
+        let may_spec = calculate_period(PeriodPreset::ThisMonth, may31);
+        let may_win = comparison_window(&may_spec).unwrap();
+        let prev_dur = may_win.prev_end.signed_duration_since(may_win.prev_start);
+        let curr_end = may_win.current_override_end.unwrap();
+        let curr_dur = curr_end.signed_duration_since(may_spec.start);
+        assert_eq!(prev_dur, curr_dur);
+        assert_eq!(prev_dur.num_days(), 30);
     }
 
     #[test]
