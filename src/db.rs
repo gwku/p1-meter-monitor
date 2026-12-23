@@ -103,6 +103,8 @@ pub struct PeriodStats {
     pub consumed_t1: f64,
     pub consumed_t2: f64,
     pub electricity_produced: f64,
+    pub produced_t1: f64,
+    pub produced_t2: f64,
     pub gas_consumed: f64,
     pub avg_power: f64,
     pub peak_power: f64,
@@ -118,6 +120,75 @@ pub struct MonthlyTotal {
     pub consumed_t2: f64,
     pub electricity_produced: f64,
     pub gas_consumed: f64,
+}
+
+/// Cumulative meter registers, in the order used by [`CounterValues`].
+const COUNTER_COLUMNS: [&str; 7] = [
+    "total_power_import_kwh",
+    "total_power_import_t1_kwh",
+    "total_power_import_t2_kwh",
+    "total_power_export_kwh",
+    "total_power_export_t1_kwh",
+    "total_power_export_t2_kwh",
+    "total_gas_m3",
+];
+
+type CounterValues = [Option<f64>; COUNTER_COLUMNS.len()];
+
+const NO_BASELINE: CounterValues = [None; COUNTER_COLUMNS.len()];
+
+/// First and last register values seen within a window, and the meter they belong to.
+struct CounterSpan {
+    first: CounterValues,
+    last: CounterValues,
+    first_meter: Option<String>,
+    last_meter: Option<String>,
+}
+
+impl CounterSpan {
+    /// Select list read back by [`CounterSpan::from_row`].
+    fn select_list() -> String {
+        let mut cols: Vec<String> = Vec::new();
+        for func in ["first_not_null", "last_not_null"] {
+            cols.extend(COUNTER_COLUMNS.iter().map(|c| format!("{func}({c})")));
+        }
+        cols.push("first_not_null(unique_id)".to_string());
+        cols.push("last_not_null(unique_id)".to_string());
+        cols.join(", ")
+    }
+
+    fn from_row(row: &Row, offset: usize) -> Result<Self> {
+        let n = COUNTER_COLUMNS.len();
+        Ok(Self {
+            first: read_counters(row, offset)?,
+            last: read_counters(row, offset + n)?,
+            first_meter: row.try_get(offset + 2 * n)?,
+            last_meter: row.try_get(offset + 2 * n + 1)?,
+        })
+    }
+
+    /// Usage per register, measured from the last reading before the window (`baseline`).
+    ///
+    /// Counting from the baseline makes consecutive periods add up exactly: whatever the meter
+    /// counted while nothing was recorded lands in the period in which readings resumed.
+    /// Without a usable baseline the first reading inside the window is used.
+    fn usage(&self, baseline: &CounterValues) -> [f64; COUNTER_COLUMNS.len()] {
+        std::array::from_fn(|i| match (self.first[i], self.last[i]) {
+            (Some(first), Some(last)) => {
+                let from = baseline[i].filter(|b| *b <= first).unwrap_or(first);
+                ((last - from) * 100.0).round() / 100.0
+            }
+            _ => 0.0,
+        })
+    }
+}
+
+fn read_counters(row: &Row, offset: usize) -> Result<CounterValues> {
+    let mut values = NO_BASELINE;
+    for (i, value) in values.iter_mut().enumerate() {
+        *value = clean_opt_f64(row.try_get(offset + i)?);
+    }
+    Ok(values)
 }
 
 pub struct QuestDbClient {
@@ -278,53 +349,70 @@ impl QuestDbClient {
         end_utc: NaiveDateTime,
     ) -> Result<PeriodStats> {
         let client = Self::connect_fresh(&self.config).await?;
-        let row = timeout(
-            QUERY_TIMEOUT,
-            client.query_one(
-                r#"
-                SELECT
-                    count(*) AS total_records,
-                    min(timestamp) AS period_start,
-                    max(timestamp) AS period_end,
-                    round(last_not_null(total_power_import_kwh) - first_not_null(total_power_import_kwh), 2) AS electricity_consumed,
-                    round(last_not_null(total_power_import_t1_kwh) - first_not_null(total_power_import_t1_kwh), 2) AS consumed_t1,
-                    round(last_not_null(total_power_import_t2_kwh) - first_not_null(total_power_import_t2_kwh), 2) AS consumed_t2,
-                    round(last_not_null(total_power_export_kwh) - first_not_null(total_power_export_kwh), 2) AS electricity_produced,
-                    round(last_not_null(total_gas_m3) - first_not_null(total_gas_m3), 2) AS gas_consumed,
-                    round(avg(active_power_w), 0) AS avg_power,
-                    round(max(active_power_w), 0) AS peak_power,
-                    last_not_null(meter_model) AS meter_model,
-                    last_not_null(unique_id) AS unique_id
-                FROM p1_meter_data
-                WHERE timestamp >= $1 AND timestamp < $2
-                "#,
-                &[&start_utc, &end_utc],
-            ),
-        )
-        .await
-        .context("Timed out querying period stats from QuestDB")?
-        .context("Failed to query period stats from QuestDB")?;
+        let sql = format!(
+            "SELECT count(*), min(timestamp), max(timestamp), \
+             round(avg(active_power_w), 0), round(max(active_power_w), 0), \
+             last_not_null(meter_model), {} \
+             FROM p1_meter_data WHERE timestamp >= $1 AND timestamp < $2",
+            CounterSpan::select_list()
+        );
+        let row = timeout(QUERY_TIMEOUT, client.query_one(&sql, &[&start_utc, &end_utc]))
+            .await
+            .context("Timed out querying period stats from QuestDB")?
+            .context("Failed to query period stats from QuestDB")?;
+
+        let span = CounterSpan::from_row(&row, 6)?;
+        let baseline =
+            Self::counters_before(&client, start_utc, span.first_meter.as_deref()).await?;
+        let [electricity_consumed, consumed_t1, consumed_t2, electricity_produced, produced_t1, produced_t2, gas_consumed] =
+            span.usage(&baseline);
 
         Ok(PeriodStats {
             total_records: row.try_get::<_, Option<i64>>(0)?.unwrap_or(0),
             period_start: row.try_get(1)?,
             period_end: row.try_get(2)?,
-            electricity_consumed: finite_or_zero(row.try_get(3)?),
-            consumed_t1: finite_or_zero(row.try_get(4)?),
-            consumed_t2: finite_or_zero(row.try_get(5)?),
-            electricity_produced: finite_or_zero(row.try_get(6)?),
-            gas_consumed: finite_or_zero(row.try_get(7)?),
-            avg_power: finite_or_zero(row.try_get(8)?),
-            peak_power: finite_or_zero(row.try_get(9)?),
+            electricity_consumed,
+            consumed_t1,
+            consumed_t2,
+            electricity_produced,
+            produced_t1,
+            produced_t2,
+            gas_consumed,
+            avg_power: finite_or_zero(row.try_get(3)?),
+            peak_power: finite_or_zero(row.try_get(4)?),
             meter_model: row
-                .try_get::<_, Option<String>>(10)?
+                .try_get::<_, Option<String>>(5)?
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Unknown".to_string()),
-            unique_id: row
-                .try_get::<_, Option<String>>(11)?
+            unique_id: span
+                .last_meter
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Unknown".to_string()),
         })
+    }
+
+    /// Last known register values of `meter` strictly before `before_utc`.
+    async fn counters_before(
+        client: &Client,
+        before_utc: NaiveDateTime,
+        meter: Option<&str>,
+    ) -> Result<CounterValues> {
+        let Some(meter) = meter else {
+            return Ok(NO_BASELINE);
+        };
+        let columns: Vec<String> = COUNTER_COLUMNS
+            .iter()
+            .map(|c| format!("last_not_null({c})"))
+            .collect();
+        let sql = format!(
+            "SELECT {} FROM p1_meter_data WHERE timestamp < $1 AND unique_id = $2",
+            columns.join(", ")
+        );
+        let row = timeout(QUERY_TIMEOUT, client.query_one(&sql, &[&before_utc, &meter]))
+            .await
+            .context("Timed out querying readings before the period from QuestDB")?
+            .context("Failed to query readings before the period from QuestDB")?;
+        read_counters(&row, 0)
     }
 
     pub async fn get_yearly_monthly_totals(&self, year: i32) -> Result<Vec<MonthlyTotal>> {
@@ -332,39 +420,51 @@ impl QuestDbClient {
         let year_end_utc = amsterdam_midnight_utc(year + 1, 1, 1)?;
 
         let client = Self::connect_fresh(&self.config).await?;
+        let sql = format!(
+            "SELECT timestamp, {} \
+             FROM p1_meter_data WHERE timestamp >= $1 AND timestamp < $2 \
+             SAMPLE BY 1M ALIGN TO CALENDAR TIME ZONE 'Europe/Amsterdam' \
+             ORDER BY timestamp ASC",
+            CounterSpan::select_list()
+        );
         let query_res = timeout(
             QUERY_TIMEOUT,
-            client.query(
-                r#"
-                SELECT
-                    timestamp,
-                    round(last_not_null(total_power_import_kwh) - first_not_null(total_power_import_kwh), 2) AS electricity_consumed,
-                    round(last_not_null(total_power_import_t1_kwh) - first_not_null(total_power_import_t1_kwh), 2) AS consumed_t1,
-                    round(last_not_null(total_power_import_t2_kwh) - first_not_null(total_power_import_t2_kwh), 2) AS consumed_t2,
-                    round(last_not_null(total_power_export_kwh) - first_not_null(total_power_export_kwh), 2) AS electricity_produced,
-                    round(last_not_null(total_gas_m3) - first_not_null(total_gas_m3), 2) AS gas_consumed
-                FROM p1_meter_data
-                WHERE timestamp >= $1 AND timestamp < $2
-                SAMPLE BY 1M ALIGN TO CALENDAR TIME ZONE 'Europe/Amsterdam'
-                ORDER BY timestamp ASC
-                "#,
-                &[&year_start_utc, &year_end_utc],
-            ),
+            client.query(&sql, &[&year_start_utc, &year_end_utc]),
         )
         .await;
 
         match query_res {
             Ok(Ok(rows)) => {
                 let mut totals = Vec::with_capacity(rows.len());
-                for row in rows {
+                // Each month starts where the previous one ended, for as long as the meter is the same.
+                let mut baseline = NO_BASELINE;
+                let mut baseline_meter: Option<String> = None;
+                for row in &rows {
+                    let span = CounterSpan::from_row(row, 1)?;
+                    if totals.is_empty() {
+                        baseline = Self::counters_before(
+                            &client,
+                            year_start_utc,
+                            span.first_meter.as_deref(),
+                        )
+                        .await?;
+                    } else if span.first_meter != baseline_meter {
+                        baseline = NO_BASELINE;
+                    }
+                    let [electricity_consumed, consumed_t1, consumed_t2, electricity_produced, _, _, gas_consumed] =
+                        span.usage(&baseline);
                     totals.push(MonthlyTotal {
                         timestamp: row.try_get(0)?,
-                        electricity_consumed: finite_or_zero(row.try_get(1)?),
-                        consumed_t1: finite_or_zero(row.try_get(2)?),
-                        consumed_t2: finite_or_zero(row.try_get(3)?),
-                        electricity_produced: finite_or_zero(row.try_get(4)?),
-                        gas_consumed: finite_or_zero(row.try_get(5)?),
+                        electricity_consumed,
+                        consumed_t1,
+                        consumed_t2,
+                        electricity_produced,
+                        gas_consumed,
                     });
+                    for (base, last) in baseline.iter_mut().zip(span.last) {
+                        *base = last.or(*base);
+                    }
+                    baseline_meter = span.last_meter;
                 }
                 Ok(totals)
             }

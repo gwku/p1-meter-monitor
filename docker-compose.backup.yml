@@ -1,17 +1,19 @@
 # QuestDB Backup Service
-# Runs daily backup using cron
+# Runs daily backup using cron. Use together with docker-compose.yml or docker-compose.prod.yml,
+# which define the network and the QuestDB volume.
 services:
   questdb-backup:
     image: alpine:latest
     container_name: questdb-backup
     volumes:
       - ./backups:/backups
-      - p1-meter-monitor_questdb_data:/source:ro
+      - ./scripts/backup_questdb.sh:/backup-script.sh:ro
+      - questdb_data:/source:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       - BACKUP_DIR=/backups
+      - SOURCE_DIR=/source
       - RETENTION_DAYS=30
-      - VOLUME_NAME=p1-meter-monitor_questdb_data
       - QUESTDB_CONTAINER=p1-questdb
     command: >
       sh -c "
@@ -24,12 +26,3 @@ services:
       - p1-network
     depends_on:
       - questdb
-
-volumes:
-  p1-meter-monitor_questdb_data:
-    external: true
-
-networks:
-  p1-network:
-    external: true
-

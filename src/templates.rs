@@ -7,7 +7,9 @@ use chrono_tz::Europe::Amsterdam;
 
 pub struct MonthlyHtmlOptions<'a> {
     pub has_csv_attachment: bool,
+    /// Content-ID of the inline period chart.
     pub graph_image: Option<&'a str>,
+    /// Content-ID of the inline yearly chart.
     pub yearly_graph_image: Option<&'a str>,
     pub prev_month_stats: Option<&'a PeriodStats>,
     /// Optional equal-duration current-period stats used for previous-month comparison
@@ -18,13 +20,28 @@ pub struct MonthlyHtmlOptions<'a> {
     pub is_monthly: bool,
 }
 
+/// Change against the previous month.
+struct Diff {
+    value: f64,
+    value_str: String,
+    percent: Option<String>,
+}
+
+impl Diff {
+    fn new(current: f64, previous: f64) -> Self {
+        let value = round_decimals(current - previous, 2);
+        Self {
+            value,
+            value_str: fmt_diff_number(value),
+            percent: (previous > 0.0).then(|| fmt_percent(value / previous * 100.0)),
+        }
+    }
+}
+
 struct PrevMonthComparison {
-    electricity_consumed_diff: f64,
-    electricity_consumed_diff_str: String,
-    electricity_consumed_diff_percent: Option<String>,
-    gas_consumed_diff: f64,
-    gas_consumed_diff_str: String,
-    gas_consumed_diff_percent: Option<String>,
+    import: Diff,
+    export: Diff,
+    gas: Diff,
 }
 
 #[derive(Template)]
@@ -38,7 +55,8 @@ struct MonthlyReportTemplate<'a> {
     consumed_t1: String,
     consumed_t2: String,
     electricity_produced: String,
-    net_consumption: String,
+    produced_t1: String,
+    produced_t2: String,
     gas_consumed: String,
     avg_power: i64,
     peak_power: i64,
@@ -116,46 +134,19 @@ pub fn generate_monthly_html(
     live_data: Option<&P1Reading>,
     opts: &MonthlyHtmlOptions<'_>,
 ) -> String {
-    let net_consumption = round_decimals(stats.electricity_consumed - stats.electricity_produced, 2);
-
     let cmp_current = opts.comparison_current_stats.unwrap_or(stats);
-    let prev_month_comparison = if opts.is_monthly {
-        opts.prev_month_stats.and_then(|prev| {
-            if prev.total_records > 0 && (prev.electricity_consumed > 0.0 || prev.gas_consumed > 0.0)
-            {
-                let elec_diff = round_decimals(
-                    cmp_current.electricity_consumed - prev.electricity_consumed,
-                    2,
-                );
-                let elec_pct = if prev.electricity_consumed > 0.0 {
-                    Some(fmt_percent(elec_diff / prev.electricity_consumed * 100.0))
-                } else {
-                    None
-                };
-
-                let gas_diff =
-                    round_decimals(cmp_current.gas_consumed - prev.gas_consumed, 2);
-                let gas_pct = if prev.gas_consumed > 0.0 {
-                    Some(fmt_percent(gas_diff / prev.gas_consumed * 100.0))
-                } else {
-                    None
-                };
-
-                Some(PrevMonthComparison {
-                    electricity_consumed_diff: elec_diff,
-                    electricity_consumed_diff_str: fmt_diff_number(elec_diff),
-                    electricity_consumed_diff_percent: elec_pct,
-                    gas_consumed_diff: gas_diff,
-                    gas_consumed_diff_str: fmt_diff_number(gas_diff),
-                    gas_consumed_diff_percent: gas_pct,
-                })
-            } else {
-                None
-            }
+    let prev_month_comparison = opts
+        .prev_month_stats
+        .filter(|prev| {
+            opts.is_monthly
+                && prev.total_records > 0
+                && (prev.electricity_consumed > 0.0 || prev.gas_consumed > 0.0)
         })
-    } else {
-        None
-    };
+        .map(|prev| PrevMonthComparison {
+            import: Diff::new(cmp_current.electricity_consumed, prev.electricity_consumed),
+            export: Diff::new(cmp_current.electricity_produced, prev.electricity_produced),
+            gas: Diff::new(cmp_current.gas_consumed, prev.gas_consumed),
+        });
 
     let tpl = MonthlyReportTemplate {
         report_title: opts.report_title,
@@ -166,7 +157,8 @@ pub fn generate_monthly_html(
         consumed_t1: fmt_two_decimals(stats.consumed_t1),
         consumed_t2: fmt_two_decimals(stats.consumed_t2),
         electricity_produced: fmt_two_decimals(stats.electricity_produced),
-        net_consumption: fmt_two_decimals(net_consumption),
+        produced_t1: fmt_two_decimals(stats.produced_t1),
+        produced_t2: fmt_two_decimals(stats.produced_t2),
         gas_consumed: fmt_two_decimals(stats.gas_consumed),
         avg_power: stats.avg_power.round() as i64,
         peak_power: stats.peak_power.round() as i64,
@@ -231,6 +223,8 @@ mod tests {
             consumed_t1: 390.08,
             consumed_t2: 242.72,
             electricity_produced: 12.14,
+            produced_t1: 3.04,
+            produced_t2: 9.10,
             gas_consumed: 31.75,
             avg_power: 866.0,
             peak_power: 5819.0,
@@ -251,8 +245,8 @@ mod tests {
             None,
             &MonthlyHtmlOptions {
                 has_csv_attachment: true,
-                graph_image: Some("AAAA"),
-                yearly_graph_image: Some("BBBB"),
+                graph_image: Some("period-graph"),
+                yearly_graph_image: Some("yearly-graph"),
                 prev_month_stats: Some(&prev),
                 comparison_current_stats: None,
                 report_title: "Maandoverzicht",
@@ -264,11 +258,17 @@ mod tests {
         assert!(html.contains("P1 Meter Maandoverzicht"));
         assert!(html.contains("PERIODE: 2026-11-01 t/m 2026-11-30"));
         assert!(html.contains("632.80 kWh"));
-        assert!(html.contains("620.66 kWh"));
+        // DSMR: tariff 1 is the low tariff (dal), tariff 2 the normal tariff.
+        assert!(html.contains(r#"Normaaltarief</td><td>242.72 kWh"#));
+        assert!(html.contains(r#"Daltarief</td><td>390.08 kWh"#));
+        // Import and export are reported separately, never netted.
+        assert!(html.contains(r#"Normaaltarief</td><td>9.10 kWh"#));
+        assert!(html.contains(r#"Daltarief</td><td>3.04 kWh"#));
+        assert!(!html.contains("620.66"));
         assert!(html.contains("+132.8 kWh (+26.6%)"));
         assert!(html.contains("-8.25 m³ (-20.6%)"));
-        assert!(html.contains("data:image/png;base64,AAAA"));
-        assert!(html.contains("data:image/png;base64,BBBB"));
+        assert!(html.contains("cid:period-graph"));
+        assert!(html.contains("cid:yearly-graph"));
         assert!(html.contains("Gedetailleerde CSV"));
     }
 
@@ -294,7 +294,7 @@ mod tests {
             },
         );
 
-        assert!(html.contains("Elektriciteit: +632.8 kWh<br>"));
+        assert!(html.contains("Afname: +632.8 kWh<br>"));
         assert!(!html.contains("+0.0%"));
         assert!(html.contains("Gas: +11.75 m³ (+58.8%)"));
     }

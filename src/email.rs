@@ -8,6 +8,16 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use std::time::Duration;
 use tracing::info;
 
+/// PNG shown inside the HTML body, which refers to it as `cid:<content_id>`.
+///
+/// Images travel as MIME parts because Gmail and several Outlook versions do not render
+/// `data:` URIs.
+#[derive(Debug, Clone)]
+pub struct InlineImage {
+    pub content_id: &'static str,
+    pub png: Vec<u8>,
+}
+
 pub struct EmailSender {
     pub config: EmailConfig,
 }
@@ -23,12 +33,13 @@ impl EmailSender {
         Self { config }
     }
 
-    pub async fn send_email(
+    fn build_message(
         &self,
         subject: &str,
         html_content: &str,
+        inline_images: Vec<InlineImage>,
         csv_attachment: Option<(&str, Vec<u8>)>,
-    ) -> Result<()> {
+    ) -> Result<Message> {
         let from_mailbox = Mailbox::new(
             Some(self.config.smtp_from_name.clone()),
             self.config
@@ -49,21 +60,35 @@ impl EmailSender {
             .header(ContentType::TEXT_HTML)
             .body(html_content.to_string());
 
-        let attached_name = csv_attachment.as_ref().map(|(name, _)| name.to_string());
+        let mut related = MultiPart::related().singlepart(html_part);
+        for image in inline_images {
+            let png_ct = ContentType::parse("image/png").expect("valid content type");
+            related = related.singlepart(
+                Attachment::new_inline(image.content_id.to_string()).body(image.png, png_ct),
+            );
+        }
 
-        let email = if let Some((csv_filename, csv_bytes)) = csv_attachment {
-            let csv_ct: ContentType = "text/csv; charset=utf-8"
-                .parse()
-                .expect("valid content type");
-            let attachment = Attachment::new(csv_filename.to_string()).body(csv_bytes, csv_ct);
-            builder
-                .multipart(MultiPart::mixed().singlepart(html_part).singlepart(attachment))
-                .context("Failed to build multipart email message")?
-        } else {
-            builder
-                .multipart(MultiPart::mixed().singlepart(html_part))
-                .context("Failed to build HTML email message")?
-        };
+        let mut body = MultiPart::mixed().multipart(related);
+        if let Some((csv_filename, csv_bytes)) = csv_attachment {
+            let csv_ct = ContentType::parse("text/csv; charset=utf-8").expect("valid content type");
+            body = body
+                .singlepart(Attachment::new(csv_filename.to_string()).body(csv_bytes, csv_ct));
+        }
+
+        builder
+            .multipart(body)
+            .context("Failed to build email message")
+    }
+
+    pub async fn send_email(
+        &self,
+        subject: &str,
+        html_content: &str,
+        inline_images: Vec<InlineImage>,
+        csv_attachment: Option<(&str, Vec<u8>)>,
+    ) -> Result<()> {
+        let attached_name = csv_attachment.as_ref().map(|(name, _)| name.to_string());
+        let email = self.build_message(subject, html_content, inline_images, csv_attachment)?;
 
         let creds = Credentials::new(
             self.config.smtp_user.clone(),
@@ -124,5 +149,43 @@ impl EmailSender {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charts_are_inline_parts_next_to_the_html() {
+        let sender = EmailSender::new(EmailConfig {
+            smtp_host: "localhost".to_string(),
+            smtp_port: 25,
+            smtp_user: String::new(),
+            smtp_pass: String::new(),
+            smtp_from: "from@example.com".to_string(),
+            smtp_from_name: "P1".to_string(),
+            smtp_to: vec!["to@example.com".to_string()],
+            security: SmtpSecurity::Plain,
+        });
+        let message = sender
+            .build_message(
+                "Test",
+                r#"<img src="cid:period-graph">"#,
+                vec![InlineImage {
+                    content_id: "period-graph",
+                    png: b"\x89PNG".to_vec(),
+                }],
+                Some(("data.csv", b"a,b".to_vec())),
+            )
+            .unwrap();
+        let raw = String::from_utf8(message.formatted()).unwrap();
+
+        assert!(raw.contains("multipart/related"));
+        assert!(raw.contains("Content-ID: <period-graph>"));
+        assert!(raw.contains("Content-Disposition: inline"));
+        assert!(raw.contains("image/png"));
+        assert!(raw.contains("cid:period-graph"));
+        assert!(raw.contains(r#"filename="data.csv""#));
     }
 }

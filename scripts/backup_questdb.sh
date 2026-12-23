@@ -10,6 +10,8 @@ RETENTION_DAYS="${RETENTION_DAYS:-30}"
 VOLUME_NAME="${VOLUME_NAME:-p1-meter-monitor_questdb_data}"
 QUESTDB_CONTAINER="${QUESTDB_CONTAINER:-p1-questdb}"
 MONITOR_CONTAINER="${MONITOR_CONTAINER:-p1-meter-monitor}"
+# Set when the QuestDB volume is already mounted here (backup container); read it directly then.
+SOURCE_DIR="${SOURCE_DIR:-}"
 
 # Create backup directory with date
 DATE=$(date +%Y%m%d_%H%M%S)
@@ -66,11 +68,15 @@ fi
 
 # Backup the volume (entire root directory including db, snapshot, etc.)
 echo "Backing up QuestDB root directory..."
-docker run --rm \
-    -v "${VOLUME_NAME}:/source:ro" \
-    -v "$(pwd)/${BACKUP_PATH}:/backup" \
-    alpine:latest \
-    sh -c "cd /source && tar czf /backup/questdb_data.tar.gz ."
+if [ -n "${SOURCE_DIR}" ]; then
+    tar czf "${BACKUP_PATH}/questdb_data.tar.gz" -C "${SOURCE_DIR}" .
+else
+    docker run --rm \
+        -v "${VOLUME_NAME}:/source:ro" \
+        -v "$(cd "${BACKUP_PATH}" && pwd):/backup" \
+        alpine:latest \
+        sh -c "cd /source && tar czf /backup/questdb_data.tar.gz ."
+fi
 
 # Release checkpoint explicitly before reporting completion (trap remains active on failure)
 release_checkpoint

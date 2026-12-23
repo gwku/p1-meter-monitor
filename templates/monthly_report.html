@@ -33,13 +33,15 @@ PERIODE: {{ period_start }} t/m {{ period_end }}
 <div class="section">
 <h2>⚡ Verbruik deze periode</h2>
 <table>
-<tr><td>Elektriciteit verbruikt</td><td>{{ electricity_consumed }} kWh{% if let Some(cmp) = prev_month_comparison %}{% if let Some(pct) = cmp.electricity_consumed_diff_percent %}<span style="color: {% if cmp.electricity_consumed_diff > 0.0 %}#d32f2f{% else %}#388e3c{% endif %}; font-size: 12px; font-weight: normal;"> ({{ pct }}%)</span>{% endif %}{% endif %}</td></tr>
-<tr><td class="indent">Normaaltarief</td><td>{{ consumed_t1 }} kWh</td></tr>
-<tr><td class="indent">Daltarief</td><td>{{ consumed_t2 }} kWh</td></tr>
-<tr><td>Elektriciteit geleverd</td><td>{{ electricity_produced }} kWh</td></tr>
-<tr class="highlight"><td>Netto verbruik</td><td>{{ net_consumption }} kWh</td></tr>
+<tr><td><strong>Stroom afgenomen van het net</strong></td><td>{{ electricity_consumed }} kWh{% if let Some(cmp) = prev_month_comparison %}{% if let Some(pct) = cmp.import.percent %}<span style="color: {% if cmp.import.value > 0.0 %}#d32f2f{% else %}#388e3c{% endif %}; font-size: 12px; font-weight: normal;"> ({{ pct }}%)</span>{% endif %}{% endif %}</td></tr>
+<tr><td class="indent">Normaaltarief</td><td>{{ consumed_t2 }} kWh</td></tr>
+<tr><td class="indent">Daltarief</td><td>{{ consumed_t1 }} kWh</td></tr>
 <tr><td>&nbsp;</td><td>&nbsp;</td></tr>
-<tr><td>Gas verbruikt</td><td>{{ gas_consumed }} m³{% if let Some(cmp) = prev_month_comparison %}{% if let Some(pct) = cmp.gas_consumed_diff_percent %}<span style="color: {% if cmp.gas_consumed_diff > 0.0 %}#d32f2f{% else %}#388e3c{% endif %}; font-size: 12px; font-weight: normal;"> ({{ pct }}%)</span>{% endif %}{% endif %}</td></tr>
+<tr><td><strong>Stroom teruggeleverd aan het net</strong></td><td>{{ electricity_produced }} kWh</td></tr>
+<tr><td class="indent">Normaaltarief</td><td>{{ produced_t2 }} kWh</td></tr>
+<tr><td class="indent">Daltarief</td><td>{{ produced_t1 }} kWh</td></tr>
+<tr><td>&nbsp;</td><td>&nbsp;</td></tr>
+<tr><td>Gas verbruikt</td><td>{{ gas_consumed }} m³{% if let Some(cmp) = prev_month_comparison %}{% if let Some(pct) = cmp.gas.percent %}<span style="color: {% if cmp.gas.value > 0.0 %}#d32f2f{% else %}#388e3c{% endif %}; font-size: 12px; font-weight: normal;"> ({{ pct }}%)</span>{% endif %}{% endif %}</td></tr>
 <tr><td>&nbsp;</td><td>&nbsp;</td></tr>
 <tr><td>Gemiddeld vermogen</td><td>{{ avg_power }} W</td></tr>
 <tr><td>Piek vermogen</td><td>{{ peak_power }} W</td></tr>
@@ -47,11 +49,14 @@ PERIODE: {{ period_start }} t/m {{ period_end }}
 <tr><td colspan="2" bgcolor="#fff3cd" style="padding: 15px 12px; margin-top: 15px; background-color: #fff3cd; border-top: 3px solid #ffc107; border-bottom: 3px solid #ffc107; font-size: 13px;">
 {% if let Some(cmp) = prev_month_comparison %}
 <strong style="color: #2c5aa0;">📊 Vergelijking met vorige maand:</strong><br>
-{% if cmp.electricity_consumed_diff != 0.0 %}
-Elektriciteit: {% if cmp.electricity_consumed_diff > 0.0 %}+{% endif %}{{ cmp.electricity_consumed_diff_str }} kWh{% if let Some(pct) = cmp.electricity_consumed_diff_percent %} ({% if cmp.electricity_consumed_diff > 0.0 %}+{% endif %}{{ pct }}%){% endif %}<br>
+{% if cmp.import.value != 0.0 %}
+Afname: {% if cmp.import.value > 0.0 %}+{% endif %}{{ cmp.import.value_str }} kWh{% if let Some(pct) = cmp.import.percent %} ({% if cmp.import.value > 0.0 %}+{% endif %}{{ pct }}%){% endif %}<br>
 {% endif %}
-{% if cmp.gas_consumed_diff != 0.0 %}
-Gas: {% if cmp.gas_consumed_diff > 0.0 %}+{% endif %}{{ cmp.gas_consumed_diff_str }} m³{% if let Some(pct) = cmp.gas_consumed_diff_percent %} ({% if cmp.gas_consumed_diff > 0.0 %}+{% endif %}{{ pct }}%){% endif %}
+{% if cmp.export.value != 0.0 %}
+Teruglevering: {% if cmp.export.value > 0.0 %}+{% endif %}{{ cmp.export.value_str }} kWh{% if let Some(pct) = cmp.export.percent %} ({% if cmp.export.value > 0.0 %}+{% endif %}{{ pct }}%){% endif %}<br>
+{% endif %}
+{% if cmp.gas.value != 0.0 %}
+Gas: {% if cmp.gas.value > 0.0 %}+{% endif %}{{ cmp.gas.value_str }} m³{% if let Some(pct) = cmp.gas.percent %} ({% if cmp.gas.value > 0.0 %}+{% endif %}{{ pct }}%){% endif %}<br>
 {% endif %}
 {% else %}
 <strong style="color: #856404; font-size: 14px;">⚠️ Vergelijking met vorige maand:</strong><br>
@@ -66,7 +71,7 @@ Gas: {% if cmp.gas_consumed_diff > 0.0 %}+{% endif %}{{ cmp.gas_consumed_diff_st
 <div class="section">
 <h2>📈 Verbruik Grafiek - Deze Periode</h2>
 <div style="text-align: center; margin: 20px 0;">
-<img src="data:image/png;base64,{{ graph }}" alt="Verbruik Grafiek" style="max-width: 100%; height: auto; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);" />
+<img src="cid:{{ graph }}" alt="Verbruik Grafiek" style="max-width: 100%; height: auto; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);" />
 </div>
 </div>
 {% endif %}
@@ -75,7 +80,7 @@ Gas: {% if cmp.gas_consumed_diff > 0.0 %}+{% endif %}{{ cmp.gas_consumed_diff_st
 <div class="section">
 <h2>📊 Maandelijks Overzicht - Dit Jaar</h2>
 <div style="text-align: center; margin: 20px 0;">
-<img src="data:image/png;base64,{{ ygraph }}" alt="Jaarlijks Overzicht" style="max-width: 100%; height: auto; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);" />
+<img src="cid:{{ ygraph }}" alt="Jaarlijks Overzicht" style="max-width: 100%; height: auto; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);" />
 </div>
 </div>
 {% endif %}
@@ -83,13 +88,13 @@ Gas: {% if cmp.gas_consumed_diff > 0.0 %}+{% endif %}{{ cmp.gas_consumed_diff_st
 <div class="section current-readings">
 <h2>📍 Huidige meterstanden (nu op de meter)</h2>
 <table>
-<tr><td><strong>Elektriciteit import</strong></td><td><strong>{{ live_import }} kWh</strong></td></tr>
-<tr><td class="indent">Normaaltarief</td><td>{{ live_import_t1 }} kWh</td></tr>
-<tr><td class="indent">Daltarief</td><td>{{ live_import_t2 }} kWh</td></tr>
+<tr><td><strong>Stroom afgenomen</strong></td><td><strong>{{ live_import }} kWh</strong></td></tr>
+<tr><td class="indent">Normaaltarief</td><td>{{ live_import_t2 }} kWh</td></tr>
+<tr><td class="indent">Daltarief</td><td>{{ live_import_t1 }} kWh</td></tr>
 <tr><td>&nbsp;</td><td>&nbsp;</td></tr>
-<tr><td><strong>Elektriciteit export</strong></td><td><strong>{{ live_export }} kWh</strong></td></tr>
-<tr><td class="indent">Normaaltarief</td><td>{{ live_export_t1 }} kWh</td></tr>
-<tr><td class="indent">Daltarief</td><td>{{ live_export_t2 }} kWh</td></tr>
+<tr><td><strong>Stroom teruggeleverd</strong></td><td><strong>{{ live_export }} kWh</strong></td></tr>
+<tr><td class="indent">Normaaltarief</td><td>{{ live_export_t2 }} kWh</td></tr>
+<tr><td class="indent">Daltarief</td><td>{{ live_export_t1 }} kWh</td></tr>
 <tr><td>&nbsp;</td><td>&nbsp;</td></tr>
 <tr><td><strong>Gas totaal</strong></td><td><strong>{{ live_gas }} m³</strong></td></tr>
 <tr><td>&nbsp;</td><td>&nbsp;</td></tr>

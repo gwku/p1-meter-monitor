@@ -1,10 +1,12 @@
 use crate::charts::{generate_period_graph, generate_yearly_graph, PeriodGraphAccumulator};
 use crate::config::AppConfig;
 use crate::db::{MeterRecord, PeriodStats, QuestDbClient};
-use crate::email::EmailSender;
+use crate::email::{EmailSender, InlineImage};
 use crate::p1_api::{P1ApiClient, P1Reading};
 use crate::templates::{generate_monthly_html, generate_test_email_html, MonthlyHtmlOptions};
 use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use chrono_tz::Europe::Amsterdam;
 use chrono_tz::Tz;
@@ -14,6 +16,9 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 use tracing::{error, info, warn};
+
+const PERIOD_GRAPH_CID: &str = "period-graph";
+const YEARLY_GRAPH_CID: &str = "yearly-graph";
 
 const CSV_HEADERS: [&str; 15] = [
     "timestamp",
@@ -102,6 +107,25 @@ pub fn is_single_full_month(start: DateTime<Tz>, end: DateTime<Tz>) -> bool {
     end.year() == expected_year && end.month() == expected_month
 }
 
+/// Dutch month and year, e.g. "maart 2026".
+pub fn month_year_nl(date: DateTime<Tz>) -> String {
+    const MONTHS: [&str; 12] = [
+        "januari",
+        "februari",
+        "maart",
+        "april",
+        "mei",
+        "juni",
+        "juli",
+        "augustus",
+        "september",
+        "oktober",
+        "november",
+        "december",
+    ];
+    format!("{} {}", MONTHS[date.month0() as usize], date.year())
+}
+
 pub fn calculate_period(period: PeriodPreset, now: DateTime<Tz>) -> PeriodSpec {
     let today_date = now.date_naive();
     let today = amsterdam_midnight(today_date);
@@ -152,7 +176,7 @@ pub fn calculate_period(period: PeriodPreset, now: DateTime<Tz>) -> PeriodSpec {
             PeriodSpec {
                 start: last_month_start,
                 end: first_of_this_month,
-                name: last_month_start.format("%B %Y").to_string(),
+                name: month_year_nl(last_month_start),
                 kind: ReportKind::Monthly,
             }
         }
@@ -161,7 +185,7 @@ pub fn calculate_period(period: PeriodPreset, now: DateTime<Tz>) -> PeriodSpec {
             PeriodSpec {
                 start: first_of_this_month,
                 end: now,
-                name: now.format("%B %Y (tot nu)").to_string(),
+                name: format!("{} (tot nu)", month_year_nl(now)),
                 kind: ReportKind::MonthToDate,
             }
         }
@@ -313,11 +337,27 @@ pub fn records_to_csv(rows: &[MeterRecord]) -> Result<Option<String>> {
 pub struct GeneratedReport {
     pub subject: String,
     pub display_name: String,
+    /// HTML body; charts are referenced as `cid:` and carried in `inline_images`.
     pub html_content: String,
+    pub inline_images: Vec<InlineImage>,
     pub csv_content: Option<Vec<u8>>,
     pub csv_filename: String,
     pub stats: PeriodStats,
     pub timings: ReportTimings,
+}
+
+impl GeneratedReport {
+    /// HTML with the charts embedded as `data:` URIs, for viewing in a browser.
+    pub fn standalone_html(&self) -> String {
+        self.inline_images
+            .iter()
+            .fold(self.html_content.clone(), |html, image| {
+                html.replace(
+                    &format!("cid:{}", image.content_id),
+                    &format!("data:image/png;base64,{}", BASE64.encode(&image.png)),
+                )
+            })
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -331,8 +371,8 @@ pub struct ReportTimings {
     pub html_render_ms: f64,
     pub total_ms: f64,
     pub csv_bytes: usize,
-    pub period_graph_b64_bytes: usize,
-    pub yearly_graph_b64_bytes: usize,
+    pub period_graph_png_bytes: usize,
+    pub yearly_graph_png_bytes: usize,
     pub html_bytes: usize,
 }
 
@@ -629,7 +669,7 @@ impl P1Reporter {
                 }
             };
             timings.period_graph_ms = t_graph.elapsed().as_secs_f64() * 1000.0;
-            timings.period_graph_b64_bytes = graph.as_ref().map(|s| s.len()).unwrap_or(0);
+            timings.period_graph_png_bytes = graph.as_ref().map(|p| p.len()).unwrap_or(0);
             (csv, graph)
         } else {
             info!("Generating period graph...");
@@ -659,7 +699,7 @@ impl P1Reporter {
                 }
             };
             timings.period_graph_ms = t.elapsed().as_secs_f64() * 1000.0;
-            timings.period_graph_b64_bytes = graph.as_ref().map(|s| s.len()).unwrap_or(0);
+            timings.period_graph_png_bytes = graph.as_ref().map(|p| p.len()).unwrap_or(0);
             (None, graph)
         };
 
@@ -688,14 +728,14 @@ impl P1Reporter {
                 }
             };
             timings.yearly_graph_ms = t.elapsed().as_secs_f64() * 1000.0;
-            timings.yearly_graph_b64_bytes = img.as_ref().map(|s| s.len()).unwrap_or(0);
+            timings.yearly_graph_png_bytes = img.as_ref().map(|s| s.len()).unwrap_or(0);
             img
         } else {
             None
         };
 
         let display_name = match spec.kind {
-            ReportKind::Monthly | ReportKind::MonthToDate => spec.start.format("%B %Y").to_string(),
+            ReportKind::Monthly | ReportKind::MonthToDate => month_year_nl(spec.start),
             ReportKind::Other => {
                 if !spec.name.is_empty() {
                     spec.name.clone()
@@ -721,8 +761,8 @@ impl P1Reporter {
             live_data.as_ref(),
             &MonthlyHtmlOptions {
                 has_csv_attachment: include_csv && csv_content.is_some(),
-                graph_image: graph_image.as_deref(),
-                yearly_graph_image: yearly_graph_image.as_deref(),
+                graph_image: graph_image.is_some().then_some(PERIOD_GRAPH_CID),
+                yearly_graph_image: yearly_graph_image.is_some().then_some(YEARLY_GRAPH_CID),
                 prev_month_stats: prev_month_stats.as_ref(),
                 comparison_current_stats: comparison_current_stats.as_ref(),
                 report_title,
@@ -733,6 +773,14 @@ impl P1Reporter {
         timings.html_render_ms = t.elapsed().as_secs_f64() * 1000.0;
         timings.html_bytes = html_content.len();
         timings.total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
+
+        let inline_images = [
+            (PERIOD_GRAPH_CID, graph_image),
+            (YEARLY_GRAPH_CID, yearly_graph_image),
+        ]
+        .into_iter()
+        .filter_map(|(content_id, png)| png.map(|png| InlineImage { content_id, png }))
+        .collect();
 
         let subject = format!("P1 Meter {} - {}", report_title, display_name);
         let csv_filename = format!(
@@ -745,6 +793,7 @@ impl P1Reporter {
             subject,
             display_name,
             html_content,
+            inline_images,
             csv_content,
             csv_filename,
             stats,
@@ -767,15 +816,21 @@ impl P1Reporter {
         };
 
         sender
-            .send_email(&report.subject, &report.html_content, attachment)
+            .send_email(
+                &report.subject,
+                &report.html_content,
+                report.inline_images,
+                attachment,
+            )
             .await?;
 
         info!("✓ Report sent successfully for {}", report.display_name);
         Ok(true)
     }
 
-    pub async fn send_monthly_report(&self) -> Result<bool> {
-        let spec = calculate_period(PeriodPreset::Month, amsterdam_now());
+    /// Sends the report for the last full month before `month_end` (a first of the month).
+    pub async fn send_monthly_report(&self, month_end: NaiveDate) -> Result<bool> {
+        let spec = calculate_period(PeriodPreset::Month, amsterdam_midnight(month_end));
         self.send_period_report(&spec, true).await
     }
 
@@ -799,7 +854,7 @@ impl P1Reporter {
 
         let html = generate_test_email_html(cfg);
         sender
-            .send_email("✅ P1 Monitor - SMTP Test Successful", &html, None)
+            .send_email("✅ P1 Monitor - SMTP Test Successful", &html, Vec::new(), None)
             .await?;
 
         info!("{}", "=".repeat(70));
@@ -819,7 +874,7 @@ mod tests {
         let now = Amsterdam.with_ymd_and_hms(2026, 12, 5, 21, 45, 0).unwrap();
         let spec = calculate_period(PeriodPreset::Month, now);
         assert_eq!(spec.kind, ReportKind::Monthly);
-        assert_eq!(spec.name, "November 2026");
+        assert_eq!(spec.name, "november 2026");
         // Nov 1 00:00 CET = Oct 31 23:00Z; Dec 1 00:00 CET = Nov 30 23:00Z
         assert_eq!(
             spec.start.with_timezone(&Utc),
@@ -833,7 +888,7 @@ mod tests {
         // January -> December of previous year
         let jan = Amsterdam.with_ymd_and_hms(2026, 1, 1, 0, 0, 5).unwrap();
         let spec2 = calculate_period(PeriodPreset::Month, jan);
-        assert_eq!(spec2.name, "December 2025");
+        assert_eq!(spec2.name, "december 2025");
         assert_eq!(
             spec2.start.with_timezone(&Utc),
             Utc.with_ymd_and_hms(2025, 11, 30, 23, 0, 0).unwrap()

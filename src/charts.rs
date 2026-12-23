@@ -1,7 +1,5 @@
 use crate::db::MonthlyTotal;
 use anyhow::{Context, Result};
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use chrono::{Datelike, TimeZone, Utc};
 use chrono_tz::Europe::Amsterdam;
 use plotters::prelude::*;
@@ -174,7 +172,7 @@ pub struct PeriodGraphSeries {
     pub export_pts: Vec<(i64, f64)>,
 }
 
-fn encode_rgb_to_png_base64(width: u32, height: u32, rgb: &[u8]) -> Result<String> {
+fn encode_rgb_to_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>> {
     let mut png_bytes = Vec::with_capacity((width * height / 4) as usize);
     {
         let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
@@ -188,7 +186,7 @@ fn encode_rgb_to_png_base64(width: u32, height: u32, rgb: &[u8]) -> Result<Strin
             .write_image_data(rgb)
             .context("Failed to write PNG pixel data")?;
     }
-    Ok(BASE64.encode(&png_bytes))
+    Ok(png_bytes)
 }
 
 fn safe_range(min_v: f64, max_v: f64, force_zero_floor: bool) -> (f64, f64) {
@@ -233,21 +231,21 @@ fn month_abbrev(month: u32) -> &'static str {
     match month {
         1 => "Jan",
         2 => "Feb",
-        3 => "Mar",
+        3 => "Mrt",
         4 => "Apr",
-        5 => "May",
+        5 => "Mei",
         6 => "Jun",
         7 => "Jul",
         8 => "Aug",
         9 => "Sep",
-        10 => "Oct",
+        10 => "Okt",
         11 => "Nov",
         12 => "Dec",
         _ => "?",
     }
 }
 
-pub fn generate_period_graph(series: &PeriodGraphSeries) -> Result<Option<String>> {
+pub fn generate_period_graph(series: &PeriodGraphSeries) -> Result<Option<Vec<u8>>> {
     if series.power_pts.is_empty() && series.import_pts.is_empty() && series.export_pts.is_empty() {
         return Ok(None);
     }
@@ -335,7 +333,7 @@ pub fn generate_period_graph(series: &PeriodGraphSeries) -> Result<Option<String
         // Plot 2: Cumulative import / export
         let mut chart2 = ChartBuilder::on(&lower)
             .caption(
-                "Cumulatieve Elektriciteit Import/Export",
+                "Meterstanden Afname & Teruglevering",
                 ("sans-serif", 20, FontStyle::Bold)
                     .into_font()
                     .color(&text_color),
@@ -355,7 +353,7 @@ pub fn generate_period_graph(series: &PeriodGraphSeries) -> Result<Option<String
             .x_label_formatter(&|x| format_ts_dd_mm_amsterdam(*x))
             .y_label_formatter(&|y| format!("{:.0}", y))
             .x_desc("Datum")
-            .y_desc("Cumulatief (kWh)")
+            .y_desc("Meterstand (kWh)")
             .axis_desc_style(
                 ("sans-serif", 14, FontStyle::Bold)
                     .into_font()
@@ -371,7 +369,7 @@ pub fn generate_period_graph(series: &PeriodGraphSeries) -> Result<Option<String
                 series.import_pts.iter().copied(),
                 red.stroke_width(2),
             ))?
-            .label("Import (kWh)")
+            .label("Afname (kWh)")
             .legend(move |(x, y)| PathElement::new(vec![(x, y), (x + 18, y)], red.stroke_width(3)));
 
         chart2
@@ -379,7 +377,7 @@ pub fn generate_period_graph(series: &PeriodGraphSeries) -> Result<Option<String
                 series.export_pts.iter().copied(),
                 green.stroke_width(2),
             ))?
-            .label("Export (kWh)")
+            .label("Teruglevering (kWh)")
             .legend(move |(x, y)| {
                 PathElement::new(vec![(x, y), (x + 18, y)], green.stroke_width(3))
             });
@@ -395,10 +393,10 @@ pub fn generate_period_graph(series: &PeriodGraphSeries) -> Result<Option<String
         root.present()?;
     }
 
-    Ok(Some(encode_rgb_to_png_base64(width, height, &buf)?))
+    Ok(Some(encode_rgb_to_png(width, height, &buf)?))
 }
 
-pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result<Option<String>> {
+pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result<Option<Vec<u8>>> {
     if monthly_data.is_empty() {
         return Ok(None);
     }
@@ -445,7 +443,7 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
         let text_color = RGBColor(40, 40, 40);
 
         // Plot 1: Monthly electricity consumption & production
-        let title1 = format!("Maandelijks Elektriciteit Verbruik & Productie - {}", year);
+        let title1 = format!("Maandelijks Elektriciteit Afname & Teruglevering - {}", year);
         let mut chart1 = ChartBuilder::on(&upper)
             .caption(
                 &title1,
@@ -496,7 +494,7 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
                     red.mix(0.85).filled(),
                 )
             }))?
-            .label("Verbruik (kWh)")
+            .label("Afname (kWh)")
             .legend(move |(x, y)| {
                 Rectangle::new([(x, y - 5), (x + 16, y + 5)], red.mix(0.85).filled())
             });
@@ -509,7 +507,7 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
                     green.mix(0.85).filled(),
                 )
             }))?
-            .label("Productie (kWh)")
+            .label("Teruglevering (kWh)")
             .legend(move |(x, y)| {
                 Rectangle::new([(x, y - 5), (x + 16, y + 5)], green.mix(0.85).filled())
             });
@@ -612,7 +610,7 @@ pub fn generate_yearly_graph(year: i32, monthly_data: &[MonthlyTotal]) -> Result
         root.present()?;
     }
 
-    Ok(Some(encode_rgb_to_png_base64(width, height, &buf)?))
+    Ok(Some(encode_rgb_to_png(width, height, &buf)?))
 }
 
 #[cfg(test)]
@@ -660,9 +658,8 @@ mod tests {
             );
         }
         let series = acc.finish().unwrap();
-        let b64 = generate_period_graph(&series).unwrap().unwrap();
-        let decoded = BASE64.decode(&b64).unwrap();
-        assert_eq!(&decoded[..8], b"\x89PNG\r\n\x1a\n");
+        let png = generate_period_graph(&series).unwrap().unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]
@@ -682,8 +679,7 @@ mod tests {
             })
             .collect();
 
-        let b64 = generate_yearly_graph(2026, &totals).unwrap().unwrap();
-        let decoded = BASE64.decode(&b64).unwrap();
-        assert_eq!(&decoded[..8], b"\x89PNG\r\n\x1a\n");
+        let png = generate_yearly_graph(2026, &totals).unwrap().unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     }
 }
