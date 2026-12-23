@@ -17,7 +17,16 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    services:
+      questdb:
+        image: questdb/questdb:9.4.3
+        ports:
+          - 8812:8812
+        options: >-
+          --health-cmd "bash -c 'echo > /dev/tcp/localhost/8812'"
+          --health-interval 5s
+          --health-retries 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -33,6 +42,9 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked
 
+      - name: Run QuestDB tests
+        run: cargo test --locked --test questdb -- --ignored
+
       - name: Run clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
@@ -46,7 +58,8 @@ jobs:
             runner: ubuntu-latest
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    # A local runner builds both platforms (it emulates amd64); GitHub has one runner per platform.
+    runs-on: ${{ vars.CI_RUNNER && vars.CI_RUNNER != 'ubuntu-latest' && vars.CI_RUNNER || matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -93,23 +106,24 @@ jobs:
       - name: Export digest
         if: github.event_name != 'pull_request'
         run: |
-          mkdir -p /tmp/digests
+          # Not /tmp: that keeps digests of earlier jobs on a self-hosted runner.
+          mkdir -p "$RUNNER_TEMP/digests"
           digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
 
       - name: Upload digest
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: digests-${{ steps.prepare.outputs.platform_pair }}
-          path: /tmp/digests/*
+          path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
 
   merge:
     if: github.event_name != 'pull_request'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
       packages: write
@@ -118,7 +132,7 @@ jobs:
       - name: Download digests
         uses: actions/download-artifact@v4
         with:
-          path: /tmp/digests
+          path: ${{ runner.temp }}/digests
           pattern: digests-*
           merge-multiple: true
 
@@ -147,7 +161,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Create manifest list and push
-        working-directory: /tmp/digests
+        working-directory: ${{ runner.temp }}/digests
         run: |
           docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)

@@ -17,6 +17,13 @@ by a HomeWizard P1 dongle (`/api/v1/data`).
 - A built-in async scheduler sends a monthly report on the 1st of each month at
   00:00 `Europe/Amsterdam` and, optionally, exports a weekly CSV on Mondays at
   00:00 `Europe/Amsterdam`.
+- A monthly report that fails, or was missed because the monitor was down, is
+  retried until it is sent. The last reported month is kept in
+  `.last-monthly-report` in the output directory, so keep that on a volume.
+- Usage is counted from the last reading before a period, so consecutive months
+  add up exactly even when readings are missing around a month boundary.
+- Electricity taken from and returned to the grid are reported separately and
+  never netted, because net metering (*salderen*) ends on 1 January 2027.
 - Reports are rendered as HTML email with inline PNG charts and an optional CSV
   attachment, and can also be generated on demand from the command line.
 
@@ -123,6 +130,7 @@ SAMPLE BY 1d;
 │   ├── email.rs                async SMTP delivery (lettre + rustls)
 │   ├── scheduler.rs            async Tokio interval and monthly/weekly cron scheduler
 │   └── logging.rs              stdout + daily rotating file logger (tracing-appender)
+├── tests/                      report queries against a real QuestDB (see tests/questdb.rs)
 ├── templates/                  compile-time Askama HTML email templates
 ├── assets/fonts/               embedded DejaVu Sans fonts for chart rendering
 ├── scripts/                    QuestDB backup and restore helpers
@@ -185,7 +193,8 @@ docker compose -f docker-compose.prod.yml up -d
 ## Notes
 
 - The email templates are written in Dutch and assume a Dutch tariff structure
-  (normaal-/daltarief). Adjust [src/templates.rs](src/templates.rs)
+  (normaal-/daltarief). On Dutch meters tariff 1 is dal and tariff 2 is normaal;
+  Belgian meters use the opposite order. Adjust [templates/monthly_report.html](templates/monthly_report.html)
   for other languages or layouts.
 - QuestDB uses its default `admin`/`quest` credentials and is only reachable on
   the internal Docker network. Change them and restrict exposed ports before

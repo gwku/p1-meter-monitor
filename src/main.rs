@@ -6,7 +6,7 @@ use p1_meter_monitor::config::{AppConfig, QuestDbConfig};
 use p1_meter_monitor::db::QuestDbClient;
 use p1_meter_monitor::logging;
 use p1_meter_monitor::reporter::{
-    amsterdam_midnight, amsterdam_now, calculate_period, inclusive_display_end, is_single_full_month,
+    amsterdam_midnight, amsterdam_now, calculate_period, inclusive_display_end, is_single_full_month, month_year_nl,
     P1Reporter, PeriodPreset, PeriodSpec, ReportKind,
 };
 use p1_meter_monitor::scheduler;
@@ -166,7 +166,7 @@ async fn run_report(args: ReportArgs) -> Result<()> {
             ReportKind::Other
         };
         let name = if kind == ReportKind::Monthly {
-            start.format("%B %Y").to_string()
+            month_year_nl(start)
         } else {
             format!(
                 "{} tot {}",
@@ -202,7 +202,7 @@ async fn run_report(args: ReportArgs) -> Result<()> {
                     fs::create_dir_all(parent)?;
                 }
             }
-            fs::write(out, &report.html_content)
+            fs::write(out, report.standalone_html())
                 .with_context(|| format!("Failed to write HTML report to {:?}", out))?;
             info!("✓ Dry-run HTML report written to {}", out.display());
         }
@@ -220,12 +220,12 @@ async fn run_report(args: ReportArgs) -> Result<()> {
             t.csv_export_ms, t.csv_bytes
         );
         println!(
-            "period_graph_ms={:.2} b64_bytes={}",
-            t.period_graph_ms, t.period_graph_b64_bytes
+            "period_graph_ms={:.2} png_bytes={}",
+            t.period_graph_ms, t.period_graph_png_bytes
         );
         println!(
-            "yearly_graph_ms={:.2} b64_bytes={}",
-            t.yearly_graph_ms, t.yearly_graph_b64_bytes
+            "yearly_graph_ms={:.2} png_bytes={}",
+            t.yearly_graph_ms, t.yearly_graph_png_bytes
         );
         println!(
             "html_render_ms={:.2} html_bytes={}",

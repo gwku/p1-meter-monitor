@@ -30,6 +30,12 @@ Add to your crontab (`crontab -e`):
 docker compose -f docker-compose.yml -f docker-compose.backup.yml up -d questdb-backup
 ```
 
+Run it once by hand to check that it works:
+
+```bash
+docker exec questdb-backup bash /backup-script.sh
+```
+
 ## Configuration
 
 The scripts read these environment variables:
